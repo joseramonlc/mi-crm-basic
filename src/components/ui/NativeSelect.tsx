@@ -36,11 +36,17 @@ export function NativeSelect({
   style,
   onFocus,
   onBlur,
+  "aria-describedby": describedByExterno,
+  "aria-invalid": invalidExterno,
   ...rest
 }: NativeSelectProps) {
   const [focused, setFocused] = React.useState(false);
   const generatedId = React.useId();
   const selId = id || generatedId;
+  // Mismo patrón que Input (JOS-203): id del error desde useId() y ARIA externo conservado.
+  const mensajeId = `${generatedId}-msg`;
+  const describedBy = [describedByExterno, error ? mensajeId : undefined].filter(Boolean).join(" ") || undefined;
+  const invalid = error ? true : invalidExterno;
   const opts: NativeSelectOption[] = options.map((o) => (typeof o === "string" ? { value: o, label: o } : o));
   const borderColor = error ? "var(--border-error)" : focused ? "var(--border-focus)" : "var(--border-strong)";
   const ring = focused ? (error ? "var(--focus-ring-error)" : "var(--focus-ring)") : "none";
@@ -84,6 +90,8 @@ export function NativeSelect({
             transition: "border-color var(--duration-base) var(--ease-standard), box-shadow var(--duration-base) var(--ease-standard)",
           }}
           {...rest}
+          aria-describedby={describedBy}
+          aria-invalid={invalid}
         >
           <option value="" disabled>
             {placeholder}
@@ -116,7 +124,11 @@ export function NativeSelect({
           <polyline points="6 9 12 15 18 9" />
         </svg>
       </div>
-      {error && <span style={{ fontFamily: "var(--font-sans)", fontSize: 12, color: "var(--color-error-text)" }}>{error}</span>}
+      {error && (
+        <span id={mensajeId} style={{ fontFamily: "var(--font-sans)", fontSize: 12, color: "var(--color-error-text-strong)" }}>
+          {error}
+        </span>
+      )}
     </div>
   );
 }

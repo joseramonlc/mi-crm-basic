@@ -73,4 +73,13 @@ describe("PillSelect (radiogroup accesible)", () => {
     const errorEl = document.getElementById(describedBy as string);
     expect(errorEl?.textContent).toBe("Elige un tipo de contacto");
   });
+
+  it("9. el error usa --color-error-text-strong y aria-describedby sigue apuntando a él (JOS-203)", () => {
+    render(<PillSelect id="tipo" label="Tipo de contacto" options={OPCIONES} error="Elige un tipo de contacto" />);
+    const grupo = screen.getByRole("radiogroup", { name: "Tipo de contacto" });
+    expect(grupo.getAttribute("aria-describedby")).toBe("tipo-error");
+    const errorEl = document.getElementById("tipo-error");
+    expect(errorEl?.textContent).toBe("Elige un tipo de contacto");
+    expect(errorEl?.getAttribute("style")).toContain("var(--color-error-text-strong)");
+  });
 });
