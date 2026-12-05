@@ -9,6 +9,7 @@ import { EMAIL_RE } from "../../../../../convex/lib/validacion";
 import { Button, Input, NativeSelect, PillSelect } from "@/components/ui";
 import { FormHeader } from "@/components/layout/FormHeader";
 import { OPCIONES_PRIORIDAD, PRIORIDAD_POR_DEFECTO, type PriorityLevel } from "@/lib/prioridad";
+import { ERROR_NOTAS_LARGAS, LONGITUD_MAX_NOTAS, textoContadorNotas } from "@/lib/notas";
 import {
   BANNER_ERROR_RED,
   ERROR_CANAL_OBLIGATORIO,
@@ -23,7 +24,7 @@ import {
   type CanalContacto,
 } from "./textos";
 
-type Campo = "nombre" | "canal" | "comoSeConocio" | "email";
+type Campo = "nombre" | "canal" | "comoSeConocio" | "email" | "notas";
 
 /** `data` del contrato de errores de M2, si el rechazo viene de un ConvexError. */
 function datosConvex(e: unknown): { code?: string; field?: string; message?: string } | undefined {
@@ -39,6 +40,9 @@ const ERROR_SERVIDOR: Record<string, { campo: Campo; texto: string }> = {
   nombre: { campo: "nombre", texto: ERROR_NOMBRE_OBLIGATORIO },
   email: { campo: "email", texto: ERROR_EMAIL_FORMATO },
   comoSeConocio: { campo: "comoSeConocio", texto: ERROR_COMO_OBLIGATORIO },
+  // JOS-74: con maxLength el alta no puede superar el tope; si el servidor lo
+  // rechaza igualmente, el mensaje va junto al campo y no en el banner de red.
+  notas: { campo: "notas", texto: ERROR_NOTAS_LARGAS },
 };
 
 /**
@@ -207,7 +211,13 @@ export default function NuevoProspectoPage() {
             rows={3}
             value={notas}
             placeholder={PLACEHOLDER_NOTA}
-            onChange={(e) => setNotas(e.target.value)}
+            maxLength={LONGITUD_MAX_NOTAS}
+            helper={textoContadorNotas(notas.length)}
+            error={errores.notas}
+            onChange={(e) => {
+              setNotas(e.target.value);
+              limpiarError("notas");
+            }}
           />
         </div>
 

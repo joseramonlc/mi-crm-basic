@@ -1,0 +1,8 @@
+Gates de JOS-74 — 2026-12-05T12:48:37+01:00
+Repo: /home/pepe/proyectos/mi-crm-basic  Commit: 8358c95  Rama: fix/jos-74-tope-notas-ui
+
+lint: EXIT 0  (log: /home/pepe/proyectos/mini-fabrica/salidas/JOS-74-gates-20261205-124837-lint.log)
+unit: EXIT 0  (log: /home/pepe/proyectos/mini-fabrica/salidas/JOS-74-gates-20261205-124837-unit.log)
+build: EXIT 0  (log: /home/pepe/proyectos/mini-fabrica/salidas/JOS-74-gates-20261205-124837-build.log)
+
+RESULTADO: PASS

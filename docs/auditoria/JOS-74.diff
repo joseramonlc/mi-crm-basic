@@ -1,0 +1,354 @@
+diff --git a/src/app/(app)/prospectos/[id]/EdicionDatos.test.tsx b/src/app/(app)/prospectos/[id]/EdicionDatos.test.tsx
+index 2fe96b3..efe5be4 100644
+--- a/src/app/(app)/prospectos/[id]/EdicionDatos.test.tsx
++++ b/src/app/(app)/prospectos/[id]/EdicionDatos.test.tsx
+@@ -10,6 +10,7 @@ import {
+   ERROR_NOMBRE_OBLIGATORIO,
+   OPCIONES_COMO_SE_CONOCIO,
+ } from "../nuevo/textos";
++import { ERROR_NOTAS_LARGAS, textoErrorNotasLargas } from "@/lib/notas";
+ import { GUARDAR_CAMBIOS, TITULO_EDICION } from "./textos";
+ import { EdicionDatos } from "./EdicionDatos";
+ 
+@@ -192,3 +193,66 @@ describe("EdicionDatos (JOS-18): formulario co-localizado de la ficha", () => {
+     expect(onGuardar).not.toHaveBeenCalled();
+   });
+ });
++
++describe("EdicionDatos: tope de notas (JOS-74)", () => {
++  const NOTA_LARGA = "a".repeat(2500);
++
++  it("el textarea «Notas» tiene maxlength=2000", () => {
++    montar();
++    expect(screen.getByLabelText("Notas").getAttribute("maxlength")).toBe("2000");
++  });
++
++  it("sin contador con texto corto; con 1.800 caracteres aparece el contador", () => {
++    montar();
++    expect(screen.queryByText(/caracteres$/)).toBeNull();
++    fireEvent.change(screen.getByLabelText("Notas"), { target: { value: "a".repeat(1800) } });
++    expect(screen.getByText("1.800 / 2.000 caracteres")).toBeDefined();
++  });
++
++  it("VALIDATION_ERROR del servidor en notas → error inline, sin banner de red", async () => {
++    const onGuardar = vi.fn().mockRejectedValue(new ConvexError({ code: "VALIDATION_ERROR", field: "notas", message: "notas demasiado largas" }));
++    montar({ onGuardar });
++    fireEvent.change(screen.getByLabelText("Notas"), { target: { value: "Nota nueva." } });
++    fireEvent.submit(screen.getByRole("form", { name: TITULO_EDICION }));
++
++    await waitFor(() => expect(screen.getByText(ERROR_NOTAS_LARGAS)).toBeDefined());
++    expect(screen.queryByText(BANNER_ERROR_RED)).toBeNull();
++    expect(screen.queryByRole("alert")).toBeNull();
++  });
++
++  it("nota antigua de 2.500 sin tocar y nombre cambiado: se guarda solo el nombre, sin error de notas", () => {
++    const { onGuardar, formulario } = montar({ prospecto: { ...PROSPECTO, notas: NOTA_LARGA } });
++    fireEvent.change(screen.getByLabelText("Nombre"), { target: { value: "Ana López" } });
++    fireEvent.submit(formulario());
++    expect(onGuardar).toHaveBeenCalledTimes(1);
++    expect(onGuardar).toHaveBeenCalledWith({ nombre: "Ana López" });
++    expect(screen.queryByText(/Las notas no pueden superar/)).toBeNull();
++  });
++
++  it("nota antigua con blancos en los bordes sin tocar: el patch sigue sin notas (comparación normalizada)", () => {
++    const { onGuardar, formulario } = montar({ prospecto: { ...PROSPECTO, notas: " " + NOTA_LARGA + " " } });
++    fireEvent.change(screen.getByLabelText("Nombre"), { target: { value: "Ana López" } });
++    fireEvent.submit(formulario());
++    expect(onGuardar).toHaveBeenCalledTimes(1);
++    expect(onGuardar).toHaveBeenCalledWith({ nombre: "Ana López" });
++    expect(screen.queryByText(/Las notas no pueden superar/)).toBeNull();
++  });
++
++  it("nota antigua modificada pero aún por encima del tope: error con el recuento y no se envía", () => {
++    const { onGuardar, onCerrar, formulario } = montar({ prospecto: { ...PROSPECTO, notas: NOTA_LARGA } });
++    fireEvent.change(screen.getByLabelText("Notas"), { target: { value: "a".repeat(2400) } });
++    fireEvent.submit(formulario());
++    expect(screen.getByText(textoErrorNotasLargas(2400))).toBeDefined();
++    expect(onGuardar).not.toHaveBeenCalled();
++    expect(onCerrar).not.toHaveBeenCalled();
++  });
++
++  it("nota antigua recortada hasta el tope: se guarda con 2.000 caracteres y sin error", () => {
++    const { onGuardar, formulario } = montar({ prospecto: { ...PROSPECTO, notas: NOTA_LARGA } });
++    fireEvent.change(screen.getByLabelText("Notas"), { target: { value: "a".repeat(2000) } });
++    fireEvent.submit(formulario());
++    expect(onGuardar).toHaveBeenCalledTimes(1);
++    expect(onGuardar).toHaveBeenCalledWith({ notas: "a".repeat(2000) });
++    expect(screen.queryByText(/Las notas no pueden superar/)).toBeNull();
++  });
++});
+diff --git a/src/app/(app)/prospectos/[id]/EdicionDatos.tsx b/src/app/(app)/prospectos/[id]/EdicionDatos.tsx
+index 3ee4b71..8816d50 100644
+--- a/src/app/(app)/prospectos/[id]/EdicionDatos.tsx
++++ b/src/app/(app)/prospectos/[id]/EdicionDatos.tsx
+@@ -4,6 +4,7 @@ import { EMAIL_RE } from "../../../../../convex/lib/validacion";
+ import type { ProspectoPublico } from "../../../../../convex/lib/proyecciones";
+ import { Button, Input, NativeSelect, PillSelect } from "@/components/ui";
+ import { OPCIONES_PRIORIDAD, type PriorityLevel } from "@/lib/prioridad";
++import { ERROR_NOTAS_LARGAS, LONGITUD_MAX_NOTAS, textoContadorNotas, textoErrorNotasLargas } from "@/lib/notas";
+ import {
+   BANNER_ERROR_RED,
+   ERROR_COMO_OBLIGATORIO,
+@@ -36,7 +37,7 @@ export interface EdicionDatosProps {
+   onCerrar: () => void;
+ }
+ 
+-type Campo = "nombre" | "email" | "comoSeConocio";
++type Campo = "nombre" | "email" | "comoSeConocio" | "notas";
+ 
+ /** `data` del contrato de errores de M2, si el rechazo viene de un ConvexError (patrón JOS-15). */
+ function datosConvex(e: unknown): { code?: string; field?: string; message?: string } | undefined {
+@@ -52,6 +53,7 @@ const ERROR_SERVIDOR: Record<string, { campo: Campo; texto: string }> = {
+   nombre: { campo: "nombre", texto: ERROR_NOMBRE_OBLIGATORIO },
+   email: { campo: "email", texto: ERROR_EMAIL_FORMATO },
+   comoSeConocio: { campo: "comoSeConocio", texto: ERROR_COMO_OBLIGATORIO },
++  notas: { campo: "notas", texto: ERROR_NOTAS_LARGAS },
+ };
+ 
+ /**
+@@ -114,11 +116,17 @@ export function EdicionDatos({ prospecto, onGuardar, onCerrar }: EdicionDatosPro
+     });
+   }
+ 
+-  function validar(): boolean {
++  function validar(patch: PatchDatos): boolean {
+     const nuevos: Partial<Record<Campo, string>> = {};
+     if (nombre.trim() === "") nuevos.nombre = ERROR_NOMBRE_OBLIGATORIO;
+     const emailLimpio = email.trim();
+     if (emailLimpio !== "" && !EMAIL_RE.test(emailLimpio)) nuevos.email = ERROR_EMAIL_FORMATO;
++    // JOS-74: maxLength no recorta una nota ANTIGUA más larga que el tope. Solo
++    // se valida si viaja en el patch (si no se toca, no bloquea editar otros
++    // campos). `patch.notas` ya va con trim: mide lo mismo que el servidor.
++    if (patch.notas !== undefined && patch.notas.length > LONGITUD_MAX_NOTAS) {
++      nuevos.notas = textoErrorNotasLargas(patch.notas.length);
++    }
+     setErrores(nuevos);
+     return Object.keys(nuevos).length === 0;
+   }
+@@ -131,7 +139,9 @@ export function EdicionDatos({ prospecto, onGuardar, onCerrar }: EdicionDatosPro
+     if (email.trim() !== inicial.email) patch.email = email.trim();
+     if (comoSeConocio !== inicial.comoSeConocio) patch.comoSeConocio = comoSeConocio;
+     if (canal !== inicial.canal) patch.canalContactoPreferido = canal;
+-    if (notas.trim() !== inicial.notas) patch.notas = notas.trim();
++    // Comparación normalizada (JOS-74): una nota antigua con blancos en los
++    // bordes no debe entrar en el patch si no se ha tocado.
++    if (notas.trim() !== inicial.notas.trim()) patch.notas = notas.trim();
+     // Volver a "medium" viaja como "medium": el backend lo traduce a ausencia
+     // (prioridadAPersistir), que ES el defecto. No es un caso especial del patch.
+     if (prioridad !== inicial.prioridad) patch.prioridad = prioridad;
+@@ -142,8 +152,9 @@ export function EdicionDatos({ prospecto, onGuardar, onCerrar }: EdicionDatosPro
+     e.preventDefault();
+     if (enviando.current) return;
+     setErrorGeneral(null);
+-    if (!validar()) return;
++    // El patch va primero: la validación de notas depende de si viajan (JOS-74).
+     const patch = calcularPatch();
++    if (!validar(patch)) return;
+     if (Object.keys(patch).length === 0) {
+       onCerrar(); // D2: nada que guardar → lectura, sin llamada ni toast.
+       return;
+@@ -212,7 +223,20 @@ export function EdicionDatos({ prospecto, onGuardar, onCerrar }: EdicionDatosPro
+         }}
+       />
+       <PillSelect label={LABEL_PRIORIDAD} options={OPCIONES_PRIORIDAD} value={prioridad} onChange={setPrioridad} />
+-      <Input label="Notas" multiline rows={3} value={notas} placeholder="Opcional" onChange={(e) => setNotas(e.target.value)} />
++      <Input
++        label="Notas"
++        multiline
++        rows={3}
++        value={notas}
++        placeholder="Opcional"
++        maxLength={LONGITUD_MAX_NOTAS}
++        helper={textoContadorNotas(notas.length)}
++        error={errores.notas}
++        onChange={(e) => {
++          setNotas(e.target.value);
++          limpiarError("notas");
++        }}
++      />
+ 
+       {errorGeneral !== null && (
+         <p
+diff --git a/src/app/(app)/prospectos/nuevo/page.test.tsx b/src/app/(app)/prospectos/nuevo/page.test.tsx
+index 164333d..5df5f68 100644
+--- a/src/app/(app)/prospectos/nuevo/page.test.tsx
++++ b/src/app/(app)/prospectos/nuevo/page.test.tsx
+@@ -8,6 +8,7 @@ import {
+   ERROR_EMAIL_FORMATO,
+   ERROR_NOMBRE_OBLIGATORIO,
+ } from "./textos";
++import { ERROR_NOTAS_LARGAS } from "@/lib/notas";
+ import NuevoProspectoPage from "./page";
+ 
+ // Sin proveedor Convex real (estrategia de JOS-22): se mockean useMutation y
+@@ -222,6 +223,35 @@ describe("selector de prioridad (JOS-51)", () => {
+   });
+ });
+ 
++describe("tope de notas (JOS-74)", () => {
++  it("el textarea «Nota inicial» tiene maxlength=2000", () => {
++    render(<NuevoProspectoPage />);
++    expect(screen.getByLabelText("Nota inicial").getAttribute("maxlength")).toBe("2000");
++  });
++
++  it("sin contador con texto corto; con 1.800 caracteres aparece el contador", () => {
++    render(<NuevoProspectoPage />);
++    const nota = screen.getByLabelText("Nota inicial");
++    fireEvent.change(nota, { target: { value: "Nota corta" } });
++    expect(screen.queryByText(/caracteres$/)).toBeNull();
++    fireEvent.change(nota, { target: { value: "a".repeat(1800) } });
++    expect(screen.getByText("1.800 / 2.000 caracteres")).toBeDefined();
++  });
++
++  it("VALIDATION_ERROR del servidor en notas → error inline bajo el campo, sin banner de red", async () => {
++    mutateMock.mockRejectedValue(new ConvexError({ code: "VALIDATION_ERROR", field: "notas", message: "notas demasiado largas" }));
++    render(<NuevoProspectoPage />);
++    rellenarObligatorios();
++    fireEvent.change(screen.getByLabelText("Nota inicial"), { target: { value: "Una nota" } });
++    fireEvent.submit(boton().closest("form") as HTMLFormElement);
++
++    await waitFor(() => expect(screen.getByText(ERROR_NOTAS_LARGAS)).toBeDefined());
++    expect(screen.queryByText(BANNER_ERROR_RED)).toBeNull();
++    expect(screen.queryByRole("alert")).toBeNull();
++    expect(pushMock).not.toHaveBeenCalled();
++  });
++});
++
+ describe("cancelar determinista (rev. 2, bloqueo 2)", () => {
+   it("URL directa (montaje limpio): cancelar hace replace a /actividad", () => {
+     render(<NuevoProspectoPage />);
+diff --git a/src/app/(app)/prospectos/nuevo/page.tsx b/src/app/(app)/prospectos/nuevo/page.tsx
+index 9b2c608..3cd8023 100644
+--- a/src/app/(app)/prospectos/nuevo/page.tsx
++++ b/src/app/(app)/prospectos/nuevo/page.tsx
+@@ -9,6 +9,7 @@ import { EMAIL_RE } from "../../../../../convex/lib/validacion";
+ import { Button, Input, NativeSelect, PillSelect } from "@/components/ui";
+ import { FormHeader } from "@/components/layout/FormHeader";
+ import { OPCIONES_PRIORIDAD, PRIORIDAD_POR_DEFECTO, type PriorityLevel } from "@/lib/prioridad";
++import { ERROR_NOTAS_LARGAS, LONGITUD_MAX_NOTAS, textoContadorNotas } from "@/lib/notas";
+ import {
+   BANNER_ERROR_RED,
+   ERROR_CANAL_OBLIGATORIO,
+@@ -23,7 +24,7 @@ import {
+   type CanalContacto,
+ } from "./textos";
+ 
+-type Campo = "nombre" | "canal" | "comoSeConocio" | "email";
++type Campo = "nombre" | "canal" | "comoSeConocio" | "email" | "notas";
+ 
+ /** `data` del contrato de errores de M2, si el rechazo viene de un ConvexError. */
+ function datosConvex(e: unknown): { code?: string; field?: string; message?: string } | undefined {
+@@ -39,6 +40,9 @@ const ERROR_SERVIDOR: Record<string, { campo: Campo; texto: string }> = {
+   nombre: { campo: "nombre", texto: ERROR_NOMBRE_OBLIGATORIO },
+   email: { campo: "email", texto: ERROR_EMAIL_FORMATO },
+   comoSeConocio: { campo: "comoSeConocio", texto: ERROR_COMO_OBLIGATORIO },
++  // JOS-74: con maxLength el alta no puede superar el tope; si el servidor lo
++  // rechaza igualmente, el mensaje va junto al campo y no en el banner de red.
++  notas: { campo: "notas", texto: ERROR_NOTAS_LARGAS },
+ };
+ 
+ /**
+@@ -207,7 +211,13 @@ export default function NuevoProspectoPage() {
+             rows={3}
+             value={notas}
+             placeholder={PLACEHOLDER_NOTA}
+-            onChange={(e) => setNotas(e.target.value)}
++            maxLength={LONGITUD_MAX_NOTAS}
++            helper={textoContadorNotas(notas.length)}
++            error={errores.notas}
++            onChange={(e) => {
++              setNotas(e.target.value);
++              limpiarError("notas");
++            }}
+           />
+         </div>
+ 
+diff --git a/src/lib/notas.test.ts b/src/lib/notas.test.ts
+new file mode 100644
+index 0000000..3b66d5b
+--- /dev/null
++++ b/src/lib/notas.test.ts
+@@ -0,0 +1,37 @@
++import { describe, expect, it } from "vitest";
++import { LONGITUD_MAX_NOTAS as MAX_SERVIDOR } from "../../convex/lib/validacion";
++import {
++  ERROR_NOTAS_LARGAS,
++  LONGITUD_MAX_NOTAS,
++  UMBRAL_AVISO_NOTAS,
++  formatearMiles,
++  textoContadorNotas,
++  textoErrorNotasLargas,
++} from "./notas";
++
++describe("tope de notas en la UI (JOS-74)", () => {
++  it("contador: oculto por debajo del umbral y con miles agrupados a partir de él", () => {
++    expect(textoContadorNotas(0)).toBeUndefined();
++    expect(textoContadorNotas(1799)).toBeUndefined();
++    expect(textoContadorNotas(1800)).toBe("1.800 / 2.000 caracteres");
++    expect(textoContadorNotas(2000)).toBe("2.000 / 2.000 caracteres");
++    expect(textoContadorNotas(2500)).toBe("2.500 / 2.000 caracteres");
++  });
++
++  it("fuente única: el tope es el del servidor y el umbral es el 90 %", () => {
++    expect(LONGITUD_MAX_NOTAS).toBe(MAX_SERVIDOR);
++    expect(UMBRAL_AVISO_NOTAS).toBe(Math.floor(LONGITUD_MAX_NOTAS * 0.9));
++  });
++
++  it("textos de error", () => {
++    expect(ERROR_NOTAS_LARGAS).toBe("Las notas no pueden superar 2.000 caracteres");
++    expect(textoErrorNotasLargas(2500)).toBe("Las notas no pueden superar 2.000 caracteres (ahora 2.500)");
++  });
++
++  it("formatearMiles agrupa con punto cada tres cifras", () => {
++    expect(formatearMiles(0)).toBe("0");
++    expect(formatearMiles(999)).toBe("999");
++    expect(formatearMiles(1000)).toBe("1.000");
++    expect(formatearMiles(1234567)).toBe("1.234.567");
++  });
++});
+diff --git a/src/lib/notas.ts b/src/lib/notas.ts
+new file mode 100644
+index 0000000..4b90fe4
+--- /dev/null
++++ b/src/lib/notas.ts
+@@ -0,0 +1,40 @@
++import { LONGITUD_MAX_NOTAS } from "../../convex/lib/validacion";
++
++/*
++ * Tope de `notas` en la UI (JOS-74). La cifra vive en el servidor
++ * (convex/lib/validacion.ts, JOS-21) y aquí solo se reexporta: la UI no la
++ * duplica. Alta y edición del prospecto usan `maxLength` con este valor.
++ */
++export { LONGITUD_MAX_NOTAS };
++
++/** A partir de aquí (90 % del tope) se muestra el contador bajo el campo. */
++export const UMBRAL_AVISO_NOTAS = Math.floor(LONGITUD_MAX_NOTAS * 0.9);
++
++/**
++ * Punto cada tres cifras, a mano: `toLocaleString("es-ES")` no agrupa los
++ * números de 4 cifras (`(1850).toLocaleString("es-ES")` → "1850").
++ */
++export function formatearMiles(n: number): string {
++  return String(Math.trunc(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ".");
++}
++
++/**
++ * Contador «1.850 / 2.000 caracteres», o `undefined` por debajo del umbral.
++ * Recibe la longitud BRUTA (`notas.length`): es lo que mide `maxLength`, así
++ * que el contador llega a «2.000 / 2.000» justo cuando el navegador para.
++ */
++export function textoContadorNotas(n: number): string | undefined {
++  if (n < UMBRAL_AVISO_NOTAS) return undefined;
++  return `${formatearMiles(n)} / ${formatearMiles(LONGITUD_MAX_NOTAS)} caracteres`;
++}
++
++/** Error inline cuando el servidor rechaza `notas` (VALIDATION_ERROR, field "notas"). */
++export const ERROR_NOTAS_LARGAS = `Las notas no pueden superar ${formatearMiles(LONGITUD_MAX_NOTAS)} caracteres`;
++
++/**
++ * Error con el recuento, para notas antiguas por encima del tope en la edición:
++ * sustituye al contador en `Input`, así que tiene que decir cuánto sobra.
++ */
++export function textoErrorNotasLargas(n: number): string {
++  return `${ERROR_NOTAS_LARGAS} (ahora ${formatearMiles(n)})`;
++}
