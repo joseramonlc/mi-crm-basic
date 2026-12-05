@@ -132,7 +132,7 @@ export function PillSelect<V extends string = string>({ label, options, value, o
         })}
       </div>
       {error && (
-        <span id={`${groupId}-error`} style={{ fontFamily: "var(--font-sans)", fontSize: 12, color: "var(--color-error-text)" }}>
+        <span id={`${groupId}-error`} style={{ fontFamily: "var(--font-sans)", fontSize: 12, color: "var(--color-error-text-strong)" }}>
           {error}
         </span>
       )}

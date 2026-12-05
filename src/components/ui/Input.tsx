@@ -26,11 +26,19 @@ export function Input({
   style,
   onFocus,
   onBlur,
+  "aria-describedby": describedByExterno,
+  "aria-invalid": invalidExterno,
   ...rest
 }: InputProps) {
   const [focused, setFocused] = React.useState(false);
   const generatedId = React.useId();
   const inputId = id || generatedId;
+  // El id del mensaje sale de useId(), no del id público: no puede chocar con un id del consumidor.
+  const mensajeId = `${generatedId}-msg`;
+  const hayMensaje = Boolean(error || helper);
+  const describedBy = [describedByExterno, hayMensaje ? mensajeId : undefined].filter(Boolean).join(" ") || undefined;
+  // Un error local manda; sin él se respeta el aria-invalid de quien llama.
+  const invalid = error ? true : invalidExterno;
   const borderColor = error ? "var(--border-error)" : focused ? "var(--border-focus)" : "var(--border-strong)";
   const ring = focused ? (error ? "var(--focus-ring-error)" : "var(--focus-ring)") : "none";
 
@@ -76,6 +84,8 @@ export function Input({
             }}
             style={fieldStyle}
             {...(rest as React.TextareaHTMLAttributes<HTMLTextAreaElement>)}
+            aria-describedby={describedBy}
+            aria-invalid={invalid}
           />
         ) : (
           <input
@@ -93,6 +103,8 @@ export function Input({
             }}
             style={fieldStyle}
             {...rest}
+            aria-describedby={describedBy}
+            aria-invalid={invalid}
           />
         )}
         {error && !multiline && (
@@ -102,9 +114,13 @@ export function Input({
         )}
       </div>
       {error ? (
-        <span style={{ fontFamily: "var(--font-sans)", fontSize: 12, color: "var(--color-error-text)" }}>{error}</span>
+        <span id={mensajeId} style={{ fontFamily: "var(--font-sans)", fontSize: 12, color: "var(--color-error-text-strong)" }}>
+          {error}
+        </span>
       ) : helper ? (
-        <span style={{ fontFamily: "var(--font-sans)", fontSize: 12, color: "var(--color-neutral-400)" }}>{helper}</span>
+        <span id={mensajeId} style={{ fontFamily: "var(--font-sans)", fontSize: 12, color: "var(--color-neutral-600)" }}>
+          {helper}
+        </span>
       ) : null}
     </div>
   );

@@ -41,6 +41,8 @@
   --color-error: #EF4444;
   --color-error-bg: #FEF2F2;
   --color-error-text: #DC2626;
+  /* Mensajes de error bajo un campo (12 px): ≥4,5:1 también sobre --surface-app (JOS-203). */
+  --color-error-text-strong: #B91C1C;
   --color-info: #3B82F6;
   --color-info-bg: #EFF6FF;
   --color-info-text: #2563EB;
