@@ -3,6 +3,10 @@ import { internal } from "./_generated/api";
 import { v } from "convex/values";
 import type { Id } from "./_generated/dataModel";
 import { eliminarProspectoEnCascada } from "./lib/borrado";
+// Bytes aproximados de un documento: basta para DIMENSIONAR; la cifra AUTORITATIVA la da
+// `getTransactionMetrics()` del paso 2. Movido a lib/ en JOS-81 para reutilizarlo en seed.ts.
+import { bytesDoc } from "./lib/bytes";
+import { normalizarEmail } from "./lib/contactos";
 import {
   LONGITUD_MAX_NOMBRE,
   LONGITUD_MAX_COMO_SE_CONOCIO,
@@ -28,12 +32,6 @@ import {
  *     siembra el peor caso medido y se ejecuta el borrado REAL midiendo
  *     `getTransactionMetrics()` — lecturas Y escrituras, con índices y el propio prospecto.
  */
-
-/** Bytes aproximados de un documento (serialización). Basta para DIMENSIONAR el peor caso;
- *  la cifra AUTORITATIVA la da `getTransactionMetrics()` del paso 2. */
-function bytesDoc(doc: unknown): number {
-  return new TextEncoder().encode(JSON.stringify(doc)).length;
-}
 
 // Cotas de lectura POR PÁGINA. Cada página del recorrido es su propia transacción; se acota
 // por bytes Y por filas para que un histórico con documentos grandes no haga fallar la
@@ -190,6 +188,22 @@ export const sembrarPeorCaso = internalMutation({
       etapaActual: "contacted",
       notas: rellenoMax(LONGITUD_MAX_NOTAS),
       fechaAlta: Date.now(),
+    });
+    // JOS-81: las 2 filas de `contactosProspecto` con sus valores MÁS PESADOS, insertadas a
+    // mano A PROPÓSITO, sin derivarlas del documento: el teléfono del peor caso en bytes
+    // ("一"×25) no tiene dígitos y la normalización no daría fila. Aquí se mide el coste de
+    // borrar 2 filas al tope, no la normalización (esa se prueba en lib/contactos.test.ts).
+    await ctx.db.insert("contactosProspecto", {
+      usuarioId: args.usuarioId,
+      prospectoId,
+      tipo: "telefono",
+      valor: "9".repeat(LONGITUD_MAX_TELEFONO),
+    });
+    await ctx.db.insert("contactosProspecto", {
+      usuarioId: args.usuarioId,
+      prospectoId,
+      tipo: "email",
+      valor: normalizarEmail(emailMaxValido())!,
     });
     for (let i = 0; i < args.numInteracciones; i++) {
       await ctx.db.insert("interacciones", {

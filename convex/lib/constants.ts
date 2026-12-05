@@ -104,3 +104,15 @@ export const MAX_RESUMEN_INTERACCIONES = 500;
  * longitud de `validacion.ts`— obliga a REMEDIR el gate.
  */
 export const MAX_INTERACCIONES_POR_PROSPECTO = 150;
+
+/**
+ * Posibles duplicados (JOS-81): cuántos prospectos DEVUELVE `prospectos.posiblesDuplicados`.
+ */
+export const MAX_DUPLICADOS = 5;
+
+/**
+ * Posibles duplicados (JOS-81): cuántas filas se LEEN de cada índice por valor buscado. No se
+ * recorta a MAX_DUPLICADOS: el orden y el recorte se hacen al final, sobre el conjunto ya
+ * clasificado. La selección es exacta mientras cada valor tenga ≤ 50 coincidencias en el tenant.
+ */
+export const MAX_CANDIDATOS_POR_VALOR = 50;

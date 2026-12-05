@@ -12,6 +12,31 @@ import {
   textoObligatorio,
 } from "./lib/validacion";
 import { MAX_RESUMEN_INTERACCIONES, MAX_RESUMEN_PROSPECTOS } from "./lib/constants";
+import { insertarContactos, paresContacto } from "./lib/contactos";
+import { bytesDoc } from "./lib/bytes";
+import type { Id } from "./_generated/dataModel";
+
+/**
+ * Guarda de la resiembra (JOS-81 §2.3). Límites de Convex por transacción: 16 MiB leídos y
+ * escritos, 32.000 documentos leídos y 16.000 escritos. Los umbrales dejan margen:
+ * - PRESUPUESTO_LECTURA_SEED: corte de la pre-lectura. `resumen` sobre sí mismo lee ~6,1 MiB.
+ * - MAX_BYTES_LEIDOS_SEED: 2·R (pre-lectura + relectura interna de cada `delete`).
+ * - MAX_DOCUMENTOS_LEIDOS_SEED: 2·N.
+ * - MAX_ESCRITURAS_SEED: borrados + inserciones (`resumen` sobre sí mismo: ~8.208).
+ * - MAX_BYTES_ESCRITOS_SEED: R + bytes estimados de la fixture (borrados contados a tamaño de
+ *   documento, lo conservador).
+ * ⚠ Se mide con `getTransactionMetrics()` y no con una estimación: el umbral es el mismo número
+ * que aplica Convex. El sobrepaso posible (un documento más lo que lea por adelantado al
+ * iterar) lo absorben los 2 MiB de margen.
+ */
+const MiB = 1024 * 1024;
+const PRESUPUESTO_LECTURA_SEED = 7 * MiB;
+const MAX_BYTES_LEIDOS_SEED = 14 * MiB;
+const MAX_DOCUMENTOS_LEIDOS_SEED = 24_000;
+const MAX_ESCRITURAS_SEED = 12_000;
+const MAX_BYTES_ESCRITOS_SEED = 14 * MiB;
+/** Marcador de la longitud de un id de Convex, para estimar bytes antes de tener los ids. */
+const ID_FICTICIO = "x".repeat(32);
 
 type Canal = "phone" | "whatsapp" | "mail" | "instagram" | "otro";
 
@@ -34,7 +59,7 @@ interface Fixture {
   etapa: Etapa;
   canal: Canal;
   comoSeConocio: string;
-  /** Opcionales; solo el escenario `resumen` los usa, para sembrar el peor caso. */
+  /** Opcionales; `resumen` los usa para sembrar el peor caso y `populated` en un prospecto (JOS-81). */
   telefono?: string;
   email?: string;
   /** Días (calendario) desde el alta hasta el dayKey del seed. */
@@ -66,8 +91,10 @@ interface Fixture {
  * argumento en lugar de derivarlo de la sesión: no es invocable desde la app y
  * las dos guardas la mantienen fuera de producción.
  *
- * Atómica: borra prospectos E interacciones de ese tenant (cascada de JOS-7
- * aplicada donde hay borrado) e inserta el escenario en la misma mutation.
+ * Atómica: borra prospectos, interacciones y filas de contacto (JOS-81) de ese
+ * tenant (cascada de JOS-7 aplicada donde hay borrado) e inserta el escenario en
+ * la misma mutation. Antes de borrar nada, una guarda acotada por documentos y
+ * por bytes comprueba que todo cabe en una transacción; si no, lanza sin escribir.
  * `dayKey` se deriva UNA vez y los fixtures se calculan relativos a él —
  * reproducible incluso cerca de medianoche.
  *
@@ -110,31 +137,17 @@ export const seed = internalMutation({
     // DST (23/25 h) porque nunca sale del día civil para horas de mañana.
     const hora = (haceDias: number, h: number) => medianoche(haceDias) + h * 3_600_000;
 
-    // Limpieza con cascada: primero las interacciones del tenant (prefijo del
-    // índice), después sus prospectos.
-    const interaccionesAntiguas = await ctx.db
-      .query("interacciones")
-      .withIndex("by_usuario_prospecto_fecha", (q) => q.eq("usuarioId", usuarioId))
-      .collect();
-    for (const doc of interaccionesAntiguas) {
-      await ctx.db.delete(doc._id);
-    }
-    const antiguos = await ctx.db
-      .query("prospectos")
-      .withIndex("by_usuario", (q) => q.eq("usuarioId", usuarioId))
-      .collect();
-    for (const doc of antiguos) {
-      await ctx.db.delete(doc._id);
-    }
-
     const FIXTURES: Record<typeof args.scenario, Fixture[]> = {
       empty: [],
       populated: [
         // Hoy: new dado de alta ayer (motor: +1 día → hoy), sin contactar aún
         { nombre: "Marta Ruiz", etapa: "new", canal: "whatsapp", comoSeConocio: "Referido", altaHaceDias: 1 },
         // Hoy: contacted hace 3 días (motor: +3 → hoy); más antiguo que Marta
+        // JOS-81: con teléfono y email escritos «a mano» para que la siembra ejercite la
+        // normalización (filas "600123123" y "carlos.vega@ejemplo.com").
         {
           nombre: "Carlos Vega", etapa: "contacted", canal: "phone", comoSeConocio: "Evento", altaHaceDias: 10,
+          telefono: "+34 600 12 31 23", email: "Carlos.Vega@Ejemplo.COM",
           interacciones: [
             { haceDias: 8, tipo: "call", resultado: "thinking", queOcurrio: "Primera llamada tras el evento; pidió tiempo para mirarlo." },
             { haceDias: 3, tipo: "message", resultado: "interested", queOcurrio: "Le envié el dossier; respondió con interés.", siguientePaso: "Proponer una presentación esta semana" },
@@ -317,8 +330,10 @@ export const seed = internalMutation({
       }),
     };
 
-    let insertados = 0;
-    for (const f of FIXTURES[args.scenario]) {
+    // ── Preparación en memoria de la fixture (sin tocar la base) ──
+    // Se calcula ANTES de la limpieza porque la guarda necesita F (filas a insertar, contando
+    // las de contacto) y B_F (bytes estimados de lo que se va a escribir).
+    const preparados = FIXTURES[args.scenario].map((f) => {
       const fechaAlta = hora(f.altaHaceDias, 9);
       const historial = f.interacciones ?? [];
       // Invariante (a): el último contacto es la fecha máxima del historial.
@@ -326,8 +341,7 @@ export const seed = internalMutation({
       const fechaUltimoContacto = fechas.length > 0 ? Math.max(...fechas) : undefined;
       // Invariante (b): el seguimiento se deriva de esa misma referencia.
       const prox = calcularFechaProximoSeguimiento(f.etapa, fechaUltimoContacto ?? fechaAlta);
-
-      const prospectoId = await ctx.db.insert("prospectos", {
+      const prospecto = {
         usuarioId,
         nombre: f.nombre,
         comoSeConocio: f.comoSeConocio,
@@ -339,19 +353,94 @@ export const seed = internalMutation({
         ...(f.notas !== undefined ? { notas: f.notas } : {}),
         ...(fechaUltimoContacto !== undefined ? { fechaUltimoContacto } : {}),
         ...(prox !== undefined ? { fechaProximoSeguimiento: prox } : {}),
-      });
-      insertados++;
+      };
+      const interacciones = historial.map((h, i) => ({
+        usuarioId,
+        fecha: fechas[i],
+        tipo: h.tipo,
+        resultado: h.resultado,
+        queOcurrio: h.queOcurrio,
+        ...(h.siguientePaso !== undefined ? { siguientePasoAcordado: h.siguientePaso } : {}),
+      }));
+      const contacto = { telefono: f.telefono, email: f.email };
+      return { prospecto, interacciones, contacto, pares: paresContacto(contacto).pares };
+    });
 
-      for (let i = 0; i < historial.length; i++) {
-        await ctx.db.insert("interacciones", {
-          usuarioId,
-          prospectoId,
-          fecha: fechas[i],
-          tipo: historial[i].tipo,
-          resultado: historial[i].resultado,
-          queOcurrio: historial[i].queOcurrio,
-          ...(historial[i].siguientePaso !== undefined ? { siguientePasoAcordado: historial[i].siguientePaso } : {}),
-        });
+    // F y B_F. Los campos de sistema y el id del prospecto se cuentan con un marcador de la
+    // longitud de un id real, para no quedarse cortos.
+    const sistema = { _id: ID_FICTICIO, _creationTime: 0 };
+    let filasFixture = 0;
+    let bytesFixture = 0;
+    for (const p of preparados) {
+      filasFixture += 1 + p.interacciones.length + p.pares.length;
+      bytesFixture += bytesDoc({ ...sistema, ...p.prospecto });
+      for (const i of p.interacciones) bytesFixture += bytesDoc({ ...sistema, prospectoId: ID_FICTICIO, ...i });
+      for (const c of p.pares) bytesFixture += bytesDoc({ ...sistema, usuarioId, prospectoId: ID_FICTICIO, ...c });
+    }
+
+    // ── Guarda de la resiembra, por documentos Y por bytes (JOS-81 §2.3) ──
+    // 1. Pre-lectura ACOTADA, antes de borrar nada: se recorren por streaming (sin `collect()`)
+    //    las interacciones, los contactos y los prospectos del tenant guardando SOLO sus `_id`,
+    //    y tras cada documento se consulta la medida autoritativa de Convex. Siempre `.used`:
+    //    cada métrica es un objeto `{ used, remaining }`.
+    const demasiado = () =>
+      new Error("seed: el tenant tiene demasiados datos para resembrar en una transacción; usa un tenant nuevo");
+    const comprobarPreLectura = async () => {
+      const m = await ctx.meta.getTransactionMetrics();
+      const leidos = m.bytesRead.used;
+      const documentos = m.documentsRead.used;
+      if (leidos > PRESUPUESTO_LECTURA_SEED || documentos + filasFixture > MAX_ESCRITURAS_SEED) throw demasiado();
+    };
+    const idsInteracciones: Id<"interacciones">[] = [];
+    for await (const doc of ctx.db
+      .query("interacciones")
+      .withIndex("by_usuario_prospecto_fecha", (q) => q.eq("usuarioId", usuarioId))) {
+      idsInteracciones.push(doc._id);
+      await comprobarPreLectura();
+    }
+    const idsContactos: Id<"contactosProspecto">[] = [];
+    for await (const doc of ctx.db
+      .query("contactosProspecto")
+      .withIndex("by_usuario_tipo_valor", (q) => q.eq("usuarioId", usuarioId))) {
+      idsContactos.push(doc._id);
+      await comprobarPreLectura();
+    }
+    const idsProspectos: Id<"prospectos">[] = [];
+    for await (const doc of ctx.db.query("prospectos").withIndex("by_usuario", (q) => q.eq("usuarioId", usuarioId))) {
+      idsProspectos.push(doc._id);
+      await comprobarPreLectura();
+    }
+
+    // 2. Comprobación completa con lo leído. INVARIANTE: desde aquí la transacción no vuelve a
+    //    LEER nada salvo la relectura interna de cada `delete` (de ahí el 2·R y el 2·N): la
+    //    inserción solo hace `insert` e `insertarContactos`, que no lee. Cualquier lectura que
+    //    se añada después de la pre-lectura (un `get`, una consulta, `sincronizarContactos`)
+    //    debe sumarse a estas cuentas o la guarda deja de ser válida.
+    const R = (await ctx.meta.getTransactionMetrics()).bytesRead.used;
+    const N = idsInteracciones.length + idsContactos.length + idsProspectos.length;
+    if (
+      2 * R > MAX_BYTES_LEIDOS_SEED ||
+      2 * N > MAX_DOCUMENTOS_LEIDOS_SEED ||
+      N + filasFixture > MAX_ESCRITURAS_SEED ||
+      R + bytesFixture > MAX_BYTES_ESCRITOS_SEED
+    ) {
+      throw demasiado();
+    }
+
+    // 3. Limpieza con cascada POR `_id` (sin volver a consultar): interacciones, contactos y
+    //    prospectos del tenant, por este orden.
+    for (const id of idsInteracciones) await ctx.db.delete(id);
+    for (const id of idsContactos) await ctx.db.delete(id);
+    for (const id of idsProspectos) await ctx.db.delete(id);
+
+    // 4. Inserción de la fixture. Cero lecturas (ver la invariante de arriba).
+    let insertados = 0;
+    for (const p of preparados) {
+      const prospectoId = await ctx.db.insert("prospectos", p.prospecto);
+      insertados++;
+      await insertarContactos(ctx, usuarioId, prospectoId, p.contacto);
+      for (const i of p.interacciones) {
+        await ctx.db.insert("interacciones", { ...i, prospectoId });
       }
     }
 

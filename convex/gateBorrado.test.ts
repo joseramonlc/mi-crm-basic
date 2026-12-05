@@ -100,6 +100,16 @@ describe("gate JOS-80 · medición real del borrado (getTransactionMetrics)", ()
       usuarioId: TENANT,
       numInteracciones: MAX_INTERACCIONES_POR_PROSPECTO,
     });
+    // JOS-81: el peor caso incluye sus 2 filas de contacto al tope; el borrado las mide y las borra.
+    const contactos = () =>
+      t.run((ctx) =>
+        ctx.db
+          .query("contactosProspecto")
+          .withIndex("by_prospecto", (q) => q.eq("prospectoId", id))
+          .collect(),
+      );
+    expect((await contactos()).map((f) => f.tipo).sort()).toEqual(["email", "telefono"]);
+
     const m = await t.mutation(internal.gateBorrado.medirBorrado, { id });
     dentroDeMargen(m);
 
@@ -109,6 +119,7 @@ describe("gate JOS-80 · medición real del borrado (getTransactionMetrics)", ()
     }));
     expect(quedan.p).toBeNull();
     expect(quedan.i).toBe(0);
+    expect(await contactos()).toHaveLength(0);
   });
 
   it("regresión con documentos históricos GRANDES (por encima de los topes actuales): completa y dentro de margen", async () => {
