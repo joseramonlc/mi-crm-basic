@@ -1,5 +1,6 @@
 import type { MutationCtx } from "../_generated/server";
 import type { Doc } from "../_generated/dataModel";
+import { borrarContactos } from "./contactos";
 
 /**
  * Borra un prospecto y TODAS sus interacciones en la transacción en curso (JOS-80).
@@ -31,5 +32,7 @@ export async function eliminarProspectoEnCascada(
   for (const interaccion of interacciones) {
     await ctx.db.delete(interaccion._id);
   }
+  // JOS-81: sus filas de contacto (como mucho 2) en la misma transacción, antes del prospecto.
+  await borrarContactos(ctx, prospecto._id);
   await ctx.db.delete(prospecto._id);
 }

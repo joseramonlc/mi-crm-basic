@@ -1,0 +1,1753 @@
+diff --git a/convex/_generated/api.d.ts b/convex/_generated/api.d.ts
+index 06ad331..18a2a2e 100644
+--- a/convex/_generated/api.d.ts
++++ b/convex/_generated/api.d.ts
+@@ -13,7 +13,9 @@ import type * as gateBorrado from "../gateBorrado.js";
+ import type * as interacciones from "../interacciones.js";
+ import type * as lib_acceso from "../lib/acceso.js";
+ import type * as lib_borrado from "../lib/borrado.js";
++import type * as lib_bytes from "../lib/bytes.js";
+ import type * as lib_constants from "../lib/constants.js";
++import type * as lib_contactos from "../lib/contactos.js";
+ import type * as lib_errores from "../lib/errores.js";
+ import type * as lib_fecha from "../lib/fecha.js";
+ import type * as lib_prioridad from "../lib/prioridad.js";
+@@ -37,7 +39,9 @@ declare const fullApi: ApiFromModules<{
+   interacciones: typeof interacciones;
+   "lib/acceso": typeof lib_acceso;
+   "lib/borrado": typeof lib_borrado;
++  "lib/bytes": typeof lib_bytes;
+   "lib/constants": typeof lib_constants;
++  "lib/contactos": typeof lib_contactos;
+   "lib/errores": typeof lib_errores;
+   "lib/fecha": typeof lib_fecha;
+   "lib/prioridad": typeof lib_prioridad;
+diff --git a/convex/contactos.test.ts b/convex/contactos.test.ts
+new file mode 100644
+index 0000000..c90c773
+--- /dev/null
++++ b/convex/contactos.test.ts
+@@ -0,0 +1,553 @@
++// @vitest-environment edge-runtime
++import { convexTest, type TestConvex } from "convex-test";
++import { ConvexError } from "convex/values";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { api, internal } from "./_generated/api";
++import type { Id } from "./_generated/dataModel";
++import { LONGITUD_MAX_EMAIL, LONGITUD_MAX_TELEFONO } from "./lib/validacion";
++import schema from "./schema";
++
++/**
++ * JOS-81 (parte A): mantenimiento de `contactosProspecto`, búsqueda `posiblesDuplicados` y
++ * relleno `rellenarContactos` (tests 3, 4, 5, 6, 7, 7b y 7c del plan).
++ */
++
++const modules = import.meta.glob(["./**/*.{js,ts}", "!./**/*.test.ts", "!./**/*.d.ts"]);
++
++// Los tests del relleno y los de 50+ prospectos hacen cientos de transacciones: con la suite
++// completa en paralelo superan los 5 s por defecto.
++vi.setConfig({ testTimeout: 60_000 });
++
++const AHORA = Date.UTC(2026, 6, 12, 10, 0, 0);
++
++const TENANT_A = "https://test.clerk|user_a";
++const TENANT_B = "https://test.clerk|user_b";
++const IDENT_A = { subject: "user_a", issuer: "https://test.clerk", tokenIdentifier: TENANT_A };
++const IDENT_B = { subject: "user_b", issuer: "https://test.clerk", tokenIdentifier: TENANT_B };
++
++type Base = TestConvex<typeof schema>;
++type TestSesion = ReturnType<Base["withIdentity"]>;
++
++function nuevaBase(opciones: { documentsRead?: number } = {}): Base {
++  return opciones.documentsRead !== undefined
++    ? convexTest({ schema, modules, transactionLimits: { documentsRead: opciones.documentsRead } })
++    : convexTest(schema, modules);
++}
++
++function crear(t: TestSesion, extra: Record<string, unknown> = {}) {
++  return t.mutation(api.prospectos.crear, {
++    nombre: "Ana Test",
++    comoSeConocio: "Referido",
++    canalContactoPreferido: "phone",
++    ...extra,
++  } as never);
++}
++
++async function filas(t: Base | TestSesion, prospectoId?: Id<"prospectos">) {
++  const todas = await t.run((ctx) => ctx.db.query("contactosProspecto").collect());
++  return todas
++    .filter((f) => prospectoId === undefined || f.prospectoId === prospectoId)
++    .map((f) => ({ usuarioId: f.usuarioId, prospectoId: f.prospectoId, tipo: f.tipo, valor: f.valor }))
++    .sort((a, b) => (a.tipo + a.valor).localeCompare(b.tipo + b.valor));
++}
++
++function buscar(t: TestSesion, args: { telefono?: string; email?: string }) {
++  return t.query(api.prospectos.posiblesDuplicados, args);
++}
++
++/** Inserción DIRECTA (sin `crear` ni filas de contacto): como los datos anteriores a JOS-81. */
++function insertarDirecto(
++  t: Base,
++  usuarioId: string,
++  campos: { nombre?: string; telefono?: string; email?: string; notas?: string } = {},
++) {
++  return t.run((ctx) =>
++    ctx.db.insert("prospectos", {
++      usuarioId,
++      nombre: campos.nombre ?? "Directo",
++      comoSeConocio: "t",
++      canalContactoPreferido: "phone",
++      etapaActual: "new",
++      fechaAlta: AHORA,
++      ...(campos.telefono !== undefined ? { telefono: campos.telefono } : {}),
++      ...(campos.email !== undefined ? { email: campos.email } : {}),
++      ...(campos.notas !== undefined ? { notas: campos.notas } : {}),
++    }),
++  );
++}
++
++beforeEach(() => {
++  vi.useFakeTimers({ toFake: ["Date"] });
++  vi.setSystemTime(AHORA);
++});
++
++afterEach(() => {
++  vi.restoreAllMocks();
++  vi.useRealTimers();
++});
++
++/* ── Mantenimiento (tests 3, 4 y 5) ───────────────────────────────────────── */
++
++describe("contactosProspecto · crear (test 3)", () => {
++  it("con teléfono y email crea 2 filas normalizadas del tenant", async () => {
++    const t = nuevaBase().withIdentity(IDENT_A);
++    const p = await crear(t, { telefono: " +34 600 12 31 23 ", email: " Ana@Ejemplo.COM " });
++    expect(await filas(t, p.id)).toEqual([
++      { usuarioId: TENANT_A, prospectoId: p.id, tipo: "email", valor: "ana@ejemplo.com" },
++      { usuarioId: TENANT_A, prospectoId: p.id, tipo: "telefono", valor: "600123123" },
++    ]);
++  });
++
++  it("sin teléfono ni email, 0 filas", async () => {
++    const t = nuevaBase().withIdentity(IDENT_A);
++    await crear(t);
++    expect(await filas(t)).toEqual([]);
++  });
++});
++
++describe("contactosProspecto · actualizar (test 4)", () => {
++  it("cambiar el teléfono sustituye su fila; vaciar el email borra la suya; el nombre no toca nada", async () => {
++    const t = nuevaBase().withIdentity(IDENT_A);
++    const p = await crear(t, { telefono: "600123123", email: "ana@ejemplo.com" });
++
++    await t.mutation(api.prospectos.actualizar, { id: p.id, telefono: "611 22 33 44" });
++    expect(await filas(t, p.id)).toEqual([
++      { usuarioId: TENANT_A, prospectoId: p.id, tipo: "email", valor: "ana@ejemplo.com" },
++      { usuarioId: TENANT_A, prospectoId: p.id, tipo: "telefono", valor: "611223344" },
++    ]);
++
++    await t.mutation(api.prospectos.actualizar, { id: p.id, email: "" });
++    expect(await filas(t, p.id)).toEqual([
++      { usuarioId: TENANT_A, prospectoId: p.id, tipo: "telefono", valor: "611223344" },
++    ]);
++
++    const antes = await t.run((ctx) => ctx.db.query("contactosProspecto").collect());
++    await t.mutation(api.prospectos.actualizar, { id: p.id, nombre: "Otro nombre" });
++    const despues = await t.run((ctx) => ctx.db.query("contactosProspecto").collect());
++    expect(despues).toEqual(antes); // mismos documentos, mismos _id: no se tocaron
++  });
++});
++
++describe("contactosProspecto · eliminar (test 5)", () => {
++  it("borra el prospecto, sus interacciones y sus filas de contacto (y no las de otro)", async () => {
++    const t = nuevaBase().withIdentity(IDENT_A);
++    const p = await crear(t, { telefono: "600123123", email: "ana@ejemplo.com" });
++    const otro = await crear(t, { telefono: "600123123" });
++    await t.mutation(api.interacciones.crear, {
++      prospectoId: p.id,
++      fecha: AHORA - 1000,
++      tipo: "call",
++      resultado: "interested",
++      queOcurrio: "Llamada",
++    } as never);
++
++    await t.mutation(api.prospectos.eliminar, { id: p.id });
++
++    const quedan = await t.run(async (ctx) => ({
++      prospecto: await ctx.db.get(p.id),
++      interacciones: (await ctx.db.query("interacciones").collect()).length,
++    }));
++    expect(quedan).toEqual({ prospecto: null, interacciones: 0 });
++    expect(await filas(t)).toEqual([
++      { usuarioId: TENANT_A, prospectoId: otro.id, tipo: "telefono", valor: "600123123" },
++    ]);
++  });
++});
++
++/* ── Búsqueda (test 6) ────────────────────────────────────────────────────── */
++
++describe("prospectos.posiblesDuplicados (test 6)", () => {
++  it("mismo teléfono escrito de otra forma → la ficha con coincide ['telefono']", async () => {
++    const t = nuevaBase().withIdentity(IDENT_A);
++    const p = await crear(t, { telefono: "600123123" });
++    expect(await buscar(t, { telefono: "+34 600-12-31-23" })).toEqual([
++      { id: p.id, nombre: "Ana Test", coincide: ["telefono"] },
++    ]);
++  });
++
++  it("solo por teléfono contra una ficha sin email → exactamente ['telefono'] (y al revés)", async () => {
++    const t = nuevaBase().withIdentity(IDENT_A);
++    const soloTel = await crear(t, { nombre: "Solo Tel", telefono: "600123123" });
++    const soloMail = await crear(t, { nombre: "Solo Mail", email: "ana@ejemplo.com" });
++    expect(await buscar(t, { telefono: "600123123" })).toEqual([
++      { id: soloTel.id, nombre: "Solo Tel", coincide: ["telefono"] },
++    ]);
++    expect(await buscar(t, { email: "ANA@ejemplo.com" })).toEqual([
++      { id: soloMail.id, nombre: "Solo Mail", coincide: ["email"] },
++    ]);
++  });
++
++  it("mezcla: la ficha sin email va detrás de la que coincide de verdad por los dos", async () => {
++    const t = nuevaBase().withIdentity(IDENT_A);
++    const sinEmail = await crear(t, { nombre: "Aaa", telefono: "600123123" });
++    const ambos = await crear(t, { nombre: "Zzz", telefono: "600123123", email: "zzz@ejemplo.com" });
++    expect(await buscar(t, { telefono: "600123123", email: "zzz@ejemplo.com" })).toEqual([
++      { id: ambos.id, nombre: "Zzz", coincide: ["telefono", "email"] },
++      { id: sinEmail.id, nombre: "Aaa", coincide: ["telefono"] },
++    ]);
++  });
++
++  it("teléfono y email del mismo prospecto → una sola entrada con los dos motivos", async () => {
++    const t = nuevaBase().withIdentity(IDENT_A);
++    const p = await crear(t, { telefono: "600123123", email: "ana@ejemplo.com" });
++    expect(await buscar(t, { telefono: "600123123", email: "Ana@Ejemplo.com" })).toEqual([
++      { id: p.id, nombre: "Ana Test", coincide: ["telefono", "email"] },
++    ]);
++  });
++
++  it("sin coincidencias → []; sin argumentos → []", async () => {
++    const t = nuevaBase().withIdentity(IDENT_A);
++    await crear(t, { telefono: "600123123", email: "ana@ejemplo.com" });
++    expect(await buscar(t, { telefono: "699999999", email: "otro@ejemplo.com" })).toEqual([]);
++    expect(await buscar(t, {})).toEqual([]);
++  });
++
++  it("aislamiento por tenant: el mismo teléfono de otro usuario no aparece", async () => {
++    const base = nuevaBase();
++    const a = base.withIdentity(IDENT_A);
++    const b = base.withIdentity(IDENT_B);
++    await crear(b, { telefono: "600123123", email: "ana@ejemplo.com" });
++    expect(await buscar(a, { telefono: "600123123", email: "ana@ejemplo.com" })).toEqual([]);
++    const propio = await crear(a, { telefono: "600123123" });
++    expect((await buscar(a, { telefono: "600123123" })).map((r) => r.id)).toEqual([propio.id]);
++  });
++
++  it("con 7 prospectos del mismo teléfono devuelve como mucho 5", async () => {
++    const t = nuevaBase().withIdentity(IDENT_A);
++    for (let i = 0; i < 7; i++) await crear(t, { nombre: `P${i}`, telefono: "600123123" });
++    expect(await buscar(t, { telefono: "600123123" })).toHaveLength(5);
++  });
++
++  it("coincidencias disjuntas: el de los dos va primero y el resto por nombre", async () => {
++    const t = nuevaBase().withIdentity(IDENT_A);
++    for (const n of ["Tel C", "Tel A", "Tel B"]) await crear(t, { nombre: n, telefono: "600123123" });
++    for (const n of ["Mail B", "Mail C", "Mail A"]) await crear(t, { nombre: n, email: "ana@ejemplo.com" });
++    await crear(t, { nombre: "Zeta Ambos", telefono: "600123123", email: "ana@ejemplo.com" });
++
++    const r = await buscar(t, { telefono: "600123123", email: "ana@ejemplo.com" });
++    expect(r.map((x) => [x.nombre, x.coincide])).toEqual([
++      ["Zeta Ambos", ["telefono", "email"]],
++      ["Mail A", ["email"]],
++      ["Mail B", ["email"]],
++      ["Mail C", ["email"]],
++      ["Tel A", ["telefono"]],
++    ]);
++  });
++
++  it("sexto en los dos índices: el que coincide por los dos sale primero", async () => {
++    const t = nuevaBase().withIdentity(IDENT_A);
++    for (let i = 0; i < 5; i++) await crear(t, { nombre: `A Tel ${i}`, telefono: "600123123" });
++    for (let i = 0; i < 5; i++) await crear(t, { nombre: `A Mail ${i}`, email: "ana@ejemplo.com" });
++    const ambos = await crear(t, { nombre: "Z Ambos", telefono: "600123123", email: "ana@ejemplo.com" });
++
++    const r = await buscar(t, { telefono: "600123123", email: "ana@ejemplo.com" });
++    expect(r).toHaveLength(5);
++    expect(r[0]).toEqual({ id: ambos.id, nombre: "Z Ambos", coincide: ["telefono", "email"] });
++  });
++
++  it("sexto en un solo índice: sale primero y con los dos motivos, no como coincidencia simple", async () => {
++    const t = nuevaBase().withIdentity(IDENT_A);
++    for (let i = 0; i < 5; i++) await crear(t, { nombre: `A Tel ${i}`, telefono: "600123123" });
++    const ambos = await crear(t, { nombre: "Z Ambos", telefono: "600123123", email: "ana@ejemplo.com" });
++
++    const r = await buscar(t, { telefono: "600123123", email: "ana@ejemplo.com" });
++    expect(r[0]).toEqual({ id: ambos.id, nombre: "Z Ambos", coincide: ["telefono", "email"] });
++  });
++
++  it("límite documentado: con 51 del mismo teléfono no lee más de 50 filas del índice y devuelve 5", async () => {
++    // documentsRead: 100 = 50 filas de índice + 50 `get`. Leer la fila 51 (y su `get`) daría
++    // 102 y convex-test lanzaría su error de límite.
++    const t = nuevaBase({ documentsRead: 100 }).withIdentity(IDENT_A);
++    for (let i = 0; i < 51; i++) await crear(t, { nombre: `P${String(i).padStart(2, "0")}`, telefono: "600123123" });
++    const r = await buscar(t, { telefono: "600123123" });
++    expect(r).toHaveLength(5);
++    expect(r.every((x) => x.coincide.length === 1 && x.coincide[0] === "telefono")).toBe(true);
++  });
++
++  it("posición 51 en un solo índice: sale primero con los dos motivos, no como «mismo email»", async () => {
++    const t = nuevaBase().withIdentity(IDENT_A);
++    for (let i = 0; i < 50; i++) await crear(t, { nombre: `A Tel ${i}`, telefono: "600123123" });
++    const ambos = await crear(t, { nombre: "Z Ambos", telefono: "600123123", email: "ana@ejemplo.com" });
++
++    const r = await buscar(t, { telefono: "600123123", email: "ana@ejemplo.com" });
++    expect(r).toHaveLength(5);
++    expect(r[0]).toEqual({ id: ambos.id, nombre: "Z Ambos", coincide: ["telefono", "email"] });
++  });
++
++  it("un teléfono o un email por encima del tope, solos, devuelven [] sin lanzar", async () => {
++    const t = nuevaBase().withIdentity(IDENT_A);
++    await crear(t, { telefono: "600123123", email: "ana@ejemplo.com" });
++    expect(await buscar(t, { telefono: "9".repeat(LONGITUD_MAX_TELEFONO + 1) })).toEqual([]);
++    expect(await buscar(t, { email: `${"a".repeat(LONGITUD_MAX_EMAIL)}@b.co` })).toEqual([]);
++  });
++
++  it("tope tras el recorte: el valor al tope con espacios exteriores se encuentra; tope + 1 se ignora", async () => {
++    const t = nuevaBase().withIdentity(IDENT_A);
++    const email = `${"a".repeat(LONGITUD_MAX_EMAIL - "@ejemplo.com".length)}@ejemplo.com`;
++    const telefono = "9".repeat(LONGITUD_MAX_TELEFONO);
++    expect(email).toHaveLength(LONGITUD_MAX_EMAIL);
++    const conEmail = await crear(t, { nombre: "Con email", email });
++    const conTel = await crear(t, { nombre: "Con tel", telefono });
++
++    expect(await buscar(t, { email: ` ${email} ` })).toEqual([
++      { id: conEmail.id, nombre: "Con email", coincide: ["email"] },
++    ]);
++    expect(await buscar(t, { telefono: `  ${telefono}  ` })).toEqual([
++      { id: conTel.id, nombre: "Con tel", coincide: ["telefono"] },
++    ]);
++    expect(await buscar(t, { email: ` a${email} ` })).toEqual([]);
++  });
++
++  it("tope por campo: el campo sobredimensionado se ignora y el otro se busca igual", async () => {
++    const t = nuevaBase().withIdentity(IDENT_A);
++    const p = await crear(t, { telefono: "600123123", email: "ana@ejemplo.com" });
++    expect(
++      await buscar(t, { telefono: "600123123", email: `${"a".repeat(LONGITUD_MAX_EMAIL)}@b.co` }),
++    ).toEqual([{ id: p.id, nombre: "Ana Test", coincide: ["telefono"] }]);
++    expect(
++      await buscar(t, { telefono: "6".repeat(LONGITUD_MAX_TELEFONO + 1), email: "ana@ejemplo.com" }),
++    ).toEqual([{ id: p.id, nombre: "Ana Test", coincide: ["email"] }]);
++  });
++
++  it("desempate estable: mismo teléfono y nombre → los 5 más antiguos, en orden de creación", async () => {
++    const t = nuevaBase().withIdentity(IDENT_A);
++    const ids: Id<"prospectos">[] = [];
++    for (let i = 0; i < 6; i++) ids.push((await crear(t, { nombre: "Igual", telefono: "600123123" })).id);
++    const r = await buscar(t, { telefono: "600123123" });
++    expect(r.map((x) => x.id)).toEqual(ids.slice(0, 5));
++  });
++
++  it("sin sesión → UNAUTHENTICATED", async () => {
++    try {
++      await nuevaBase().query(api.prospectos.posiblesDuplicados, { telefono: "600123123" });
++    } catch (e) {
++      expect(e).toBeInstanceOf(ConvexError);
++      expect((e as ConvexError<{ code: string }>).data.code).toBe("UNAUTHENTICATED");
++      return;
++    }
++    throw new Error("se esperaba UNAUTHENTICATED");
++  });
++});
++
++/* ── Relleno (tests 7, 7b y 7c) ───────────────────────────────────────────── */
++
++type ArgsLote = {
++  cursor?: string | null;
++  numItems?: number;
++  procesadosAntes?: number;
++  omitidosAntes?: number;
++  ejecucionId?: string;
++};
++
++async function trabajosRelleno(t: Base) {
++  const trabajos = await t.run((ctx) => ctx.db.system.query("_scheduled_functions").collect());
++  return trabajos
++    .filter((j) => j.name.includes("rellenarContactos"))
++    .map((j) => ({ estado: j.state.kind, args: j.args[0] as ArgsLote }));
++}
++
++function lineasLog(espia: { mock: { calls: unknown[][] } }): string[] {
++  return espia.mock.calls.map((c) => String(c[0])).filter((l) => l.startsWith("rellenarContactos:"));
++}
++
++const telefonoDe = (i: number) => `600${String(i).padStart(6, "0")}`;
++const emailDe = (i: number) => `p${i}@ejemplo.com`;
++
++/** Fakes del planificador del test 7: UNA sola llamada a useFakeTimers en todo el test. */
++function relojDelPlanificador(T: number) {
++  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
++  vi.setSystemTime(T);
++  let n = 0;
++  // Secuencia creciente y conocida: cada llamada, un valor distinto, la haga quien la haga.
++  return vi.spyOn(Math, "random").mockImplementation(() => {
++    n += 1;
++    return n / 1000 + 0.000123;
++  });
++}
++
++describe("prospectos.rellenarContactos (test 7)", () => {
++  it("rellena 250 prospectos de 2 usuarios, es idempotente, reanudable y propaga su ejecucionId", async () => {
++    const T = Date.UTC(2026, 11, 5, 12, 0, 0);
++    const random = relojDelPlanificador(T);
++    const log = vi.spyOn(console, "log").mockImplementation(() => {});
++    const t = nuevaBase();
++
++    const ids: Id<"prospectos">[] = [];
++    await t.run(async (ctx) => {
++      for (let i = 0; i < 250; i++) {
++        ids.push(
++          await ctx.db.insert("prospectos", {
++            usuarioId: i % 2 === 0 ? TENANT_A : TENANT_B,
++            nombre: `P${i}`,
++            telefono: telefonoDe(i),
++            email: emailDe(i),
++            comoSeConocio: "t",
++            canalContactoPreferido: "phone",
++            etapaActual: "new",
++            fechaAlta: T,
++          }),
++        );
++      }
++    });
++    expect(await filas(t)).toEqual([]);
++
++    // Primera cadena, lanzada en T sin cursor ni ejecucionId.
++    const r1 = await t.mutation(internal.prospectos.rellenarContactos, {});
++    expect(r1.ejecucionId.startsWith(`${T}-`)).toBe(true);
++    vi.setSystemTime(T + 1000);
++    await t.finishAllScheduledFunctions(vi.runAllTimers);
++
++    const trabajos1 = await trabajosRelleno(t);
++    expect(trabajos1.length).toBeGreaterThan(0);
++    expect(trabajos1.every((j) => j.args.ejecucionId === r1.ejecucionId)).toBe(true);
++    expect(trabajos1.some((j) => j.estado === "pending")).toBe(false);
++    expect(lineasLog(log)).toContain(`rellenarContactos: ejecucion ${r1.ejecucionId}, TERMINADO, total 250, omitidos 0`);
++
++    const todas = await filas(t);
++    expect(todas).toHaveLength(500);
++    for (let i = 0; i < 250; i++) {
++      expect(await filas(t, ids[i])).toEqual([
++        { usuarioId: i % 2 === 0 ? TENANT_A : TENANT_B, prospectoId: ids[i], tipo: "email", valor: emailDe(i) },
++        { usuarioId: i % 2 === 0 ? TENANT_A : TENANT_B, prospectoId: ids[i], tipo: "telefono", valor: telefonoDe(i) },
++      ]);
++    }
++
++    // Segunda cadena, en el MISMO instante T: idempotente y con un id distinto.
++    vi.setSystemTime(T);
++    const filasAntes = await t.run((ctx) => ctx.db.query("contactosProspecto").collect());
++    const r2 = await t.mutation(internal.prospectos.rellenarContactos, {});
++    expect(r2.ejecucionId.startsWith(`${T}-`)).toBe(true);
++    expect(r2.ejecucionId).not.toBe(r1.ejecucionId);
++    await t.finishAllScheduledFunctions(vi.runAllTimers);
++    const trabajos2 = (await trabajosRelleno(t)).slice(trabajos1.length);
++    expect(trabajos2.length).toBeGreaterThan(0);
++    expect(trabajos2.every((j) => j.args.ejecucionId === r2.ejecucionId)).toBe(true);
++    expect(await t.run((ctx) => ctx.db.query("contactosProspecto").collect())).toEqual(filasAntes);
++
++    // Reanudación desde un cursor intermedio: se borran las filas de lo que queda por delante
++    // del cursor y el relleno las repone sin duplicar las demás.
++    const { continueCursor, page } = await t.run((ctx) =>
++      ctx.db.query("prospectos").paginate({ cursor: null, numItems: 100 }),
++    );
++    const restantes = ids.filter((id) => !page.some((p) => p._id === id));
++    expect(restantes).toHaveLength(150);
++    await t.run(async (ctx) => {
++      for (const fila of await ctx.db.query("contactosProspecto").collect()) {
++        if (restantes.includes(fila.prospectoId)) await ctx.db.delete(fila._id);
++      }
++    });
++    expect(await filas(t)).toHaveLength(200);
++    const r3 = await t.mutation(internal.prospectos.rellenarContactos, {
++      cursor: continueCursor,
++      procesadosAntes: 100,
++      omitidosAntes: 0,
++    });
++    await t.finishAllScheduledFunctions(vi.runAllTimers);
++    expect(await filas(t)).toHaveLength(500);
++    expect(lineasLog(log)).toContain(`rellenarContactos: ejecucion ${r3.ejecucionId}, TERMINADO, total 250, omitidos 0`);
++    expect((await trabajosRelleno(t)).some((j) => j.estado === "pending")).toBe(false);
++
++    random.mockRestore();
++  });
++
++  it.each([{ numItems: 0 }, { numItems: 1.5 }, { numItems: 101 }, { procesadosAntes: -1 }, { omitidosAntes: -1 }])(
++    "argumentos operativos inválidos (%o) → lanza antes de leer",
++    async (args) => {
++      const t = nuevaBase();
++      await expect(t.mutation(internal.prospectos.rellenarContactos, args)).rejects.toThrow(/rellenarContactos/);
++    },
++  );
++});
++
++describe("prospectos.rellenarContactos · SplitRequired a través de la mutación (test 7b)", () => {
++  it("una página SplitRequired no escribe ni avanza: reprograma desde el mismo cursor con la mitad", async () => {
++    const T = Date.UTC(2026, 11, 5, 12, 0, 0);
++    const random = relojDelPlanificador(T);
++    const log = vi.spyOn(console, "log").mockImplementation(() => {});
++    const t = nuevaBase();
++    await t.run(async (ctx) => {
++      for (let i = 0; i < 150; i++) {
++        await ctx.db.insert("prospectos", {
++          usuarioId: TENANT_A,
++          nombre: `P${i}`,
++          telefono: telefonoDe(i),
++          email: emailDe(i),
++          comoSeConocio: "t",
++          canalContactoPreferido: "phone",
++          etapaActual: "new",
++          fechaAlta: T,
++        });
++      }
++    });
++
++    const r = await t.mutation(internal.prospectos.rellenarContactos, {});
++    // (a) sin filas escritas (si convex-test dejara de partir aquí, este es el aviso: ver plan §3 7b)
++    expect(await filas(t)).toEqual([]);
++    // (b) exactamente un trabajo pendiente, mismo cursor, mitad de filas, mismo id
++    const trabajos = await trabajosRelleno(t);
++    expect(trabajos).toHaveLength(1);
++    expect(trabajos[0].estado).toBe("pending");
++    expect(trabajos[0].args).toMatchObject({ cursor: null, numItems: 50, procesadosAntes: 0 });
++    expect(trabajos[0].args.ejecucionId).toBeDefined();
++    // (c) sin TERMINADO
++    expect(lineasLog(log).some((l) => l.includes("TERMINADO"))).toBe(false);
++    // (d) resultado del lote
++    expect(r).toEqual({ ejecucionId: trabajos[0].args.ejecucionId, accion: "reintentar", total: 0, omitidos: 0 });
++
++    await t.finishAllScheduledFunctions(vi.runAllTimers);
++    expect(await filas(t)).toHaveLength(300);
++    const todos = await trabajosRelleno(t);
++    expect(todos.every((j) => j.args.ejecucionId === r.ejecucionId)).toBe(true);
++    expect(todos.some((j) => j.estado === "pending")).toBe(false);
++    expect(lineasLog(log)).toContain(`rellenarContactos: ejecucion ${r.ejecucionId}, TERMINADO, total 150, omitidos 0`);
++
++    random.mockRestore();
++  });
++});
++
++describe("prospectos.rellenarContactos · valores históricos fuera de tope (test 7c)", () => {
++  it("no los indexa, los cuenta en omitidos y la búsqueda los ignora sin lanzar", async () => {
++    const T = Date.UTC(2026, 11, 5, 12, 0, 0);
++    const random = relojDelPlanificador(T);
++    const log = vi.spyOn(console, "log").mockImplementation(() => {});
++    const base = nuevaBase();
++    const t = base.withIdentity(IDENT_A);
++
++    const telefonoLargo = "6".repeat(LONGITUD_MAX_TELEFONO + 1); // 26 dígitos
++    const emailLargo = `${"b".repeat(LONGITUD_MAX_EMAIL + 10 - "@ejemplo.com".length)}@ejemplo.com`;
++    const telefonoC = "+34 600 12 31 23" + " ".repeat(10) + "x".repeat(10);
++    expect(emailLargo).toHaveLength(LONGITUD_MAX_EMAIL + 10);
++
++    const a = await insertarDirecto(base, TENANT_A, { nombre: "A", telefono: telefonoLargo, email: "a@ejemplo.com" });
++    const b = await insertarDirecto(base, TENANT_A, { nombre: "B", telefono: "611223344", email: emailLargo });
++    const c = await insertarDirecto(base, TENANT_A, { nombre: "C", telefono: telefonoC });
++
++    const r = await base.mutation(internal.prospectos.rellenarContactos, {});
++    await base.finishAllScheduledFunctions(vi.runAllTimers);
++
++    // (1)
++    expect(await filas(base, a)).toEqual([{ usuarioId: TENANT_A, prospectoId: a, tipo: "email", valor: "a@ejemplo.com" }]);
++    expect(await filas(base, b)).toEqual([{ usuarioId: TENANT_A, prospectoId: b, tipo: "telefono", valor: "611223344" }]);
++    expect(await filas(base, c)).toEqual([]);
++    // (2)
++    expect(r).toMatchObject({ accion: "terminar", total: 3, omitidos: 3 });
++    expect(lineasLog(log)).toContain(`rellenarContactos: ejecucion ${r.ejecucionId}, TERMINADO, total 3, omitidos 3`);
++    // (3)
++    expect(await buscar(t, { telefono: telefonoLargo })).toEqual([]);
++    expect(await buscar(t, { email: "a@ejemplo.com" })).toEqual([{ id: a, nombre: "A", coincide: ["email"] }]);
++    // (4)
++    expect(await buscar(t, { email: emailLargo })).toEqual([]);
++    expect(await buscar(t, { telefono: "611223344" })).toEqual([{ id: b, nombre: "B", coincide: ["telefono"] }]);
++    // (5)
++    expect(await buscar(t, { telefono: "600123123" })).toEqual([]);
++    // (6)
++    await t.mutation(api.prospectos.actualizar, { id: a, nombre: "A bis" });
++    expect(await filas(base, a)).toEqual([{ usuarioId: TENANT_A, prospectoId: a, tipo: "email", valor: "a@ejemplo.com" }]);
++    await t.mutation(api.prospectos.actualizar, { id: a, email: "nuevo@ejemplo.com" });
++    expect(await filas(base, a)).toEqual([
++      { usuarioId: TENANT_A, prospectoId: a, tipo: "email", valor: "nuevo@ejemplo.com" },
++    ]);
++
++    random.mockRestore();
++  });
++});
+diff --git a/convex/gateBorrado.test.ts b/convex/gateBorrado.test.ts
+index 5ca3111..873458b 100644
+--- a/convex/gateBorrado.test.ts
++++ b/convex/gateBorrado.test.ts
+@@ -100,6 +100,16 @@ describe("gate JOS-80 · medición real del borrado (getTransactionMetrics)", ()
+       usuarioId: TENANT,
+       numInteracciones: MAX_INTERACCIONES_POR_PROSPECTO,
+     });
++    // JOS-81: el peor caso incluye sus 2 filas de contacto al tope; el borrado las mide y las borra.
++    const contactos = () =>
++      t.run((ctx) =>
++        ctx.db
++          .query("contactosProspecto")
++          .withIndex("by_prospecto", (q) => q.eq("prospectoId", id))
++          .collect(),
++      );
++    expect((await contactos()).map((f) => f.tipo).sort()).toEqual(["email", "telefono"]);
++
+     const m = await t.mutation(internal.gateBorrado.medirBorrado, { id });
+     dentroDeMargen(m);
+ 
+@@ -109,6 +119,7 @@ describe("gate JOS-80 · medición real del borrado (getTransactionMetrics)", ()
+     }));
+     expect(quedan.p).toBeNull();
+     expect(quedan.i).toBe(0);
++    expect(await contactos()).toHaveLength(0);
+   });
+ 
+   it("regresión con documentos históricos GRANDES (por encima de los topes actuales): completa y dentro de margen", async () => {
+diff --git a/convex/gateBorrado.ts b/convex/gateBorrado.ts
+index 590bc64..f59f09b 100644
+--- a/convex/gateBorrado.ts
++++ b/convex/gateBorrado.ts
+@@ -3,6 +3,10 @@ import { internal } from "./_generated/api";
+ import { v } from "convex/values";
+ import type { Id } from "./_generated/dataModel";
+ import { eliminarProspectoEnCascada } from "./lib/borrado";
++// Bytes aproximados de un documento: basta para DIMENSIONAR; la cifra AUTORITATIVA la da
++// `getTransactionMetrics()` del paso 2. Movido a lib/ en JOS-81 para reutilizarlo en seed.ts.
++import { bytesDoc } from "./lib/bytes";
++import { normalizarEmail } from "./lib/contactos";
+ import {
+   LONGITUD_MAX_NOMBRE,
+   LONGITUD_MAX_COMO_SE_CONOCIO,
+@@ -29,12 +33,6 @@ import {
+  *     `getTransactionMetrics()` — lecturas Y escrituras, con índices y el propio prospecto.
+  */
+ 
+-/** Bytes aproximados de un documento (serialización). Basta para DIMENSIONAR el peor caso;
+- *  la cifra AUTORITATIVA la da `getTransactionMetrics()` del paso 2. */
+-function bytesDoc(doc: unknown): number {
+-  return new TextEncoder().encode(JSON.stringify(doc)).length;
+-}
+-
+ // Cotas de lectura POR PÁGINA. Cada página del recorrido es su propia transacción; se acota
+ // por bytes Y por filas para que un histórico con documentos grandes no haga fallar la
+ // auditoría dentro de una sola página (sugerencia del auditor). 4 MiB deja margen holgado
+@@ -191,6 +189,22 @@ export const sembrarPeorCaso = internalMutation({
+       notas: rellenoMax(LONGITUD_MAX_NOTAS),
+       fechaAlta: Date.now(),
+     });
++    // JOS-81: las 2 filas de `contactosProspecto` con sus valores MÁS PESADOS, insertadas a
++    // mano A PROPÓSITO, sin derivarlas del documento: el teléfono del peor caso en bytes
++    // ("一"×25) no tiene dígitos y la normalización no daría fila. Aquí se mide el coste de
++    // borrar 2 filas al tope, no la normalización (esa se prueba en lib/contactos.test.ts).
++    await ctx.db.insert("contactosProspecto", {
++      usuarioId: args.usuarioId,
++      prospectoId,
++      tipo: "telefono",
++      valor: "9".repeat(LONGITUD_MAX_TELEFONO),
++    });
++    await ctx.db.insert("contactosProspecto", {
++      usuarioId: args.usuarioId,
++      prospectoId,
++      tipo: "email",
++      valor: normalizarEmail(emailMaxValido())!,
++    });
+     for (let i = 0; i < args.numInteracciones; i++) {
+       await ctx.db.insert("interacciones", {
+         usuarioId: args.usuarioId,
+diff --git a/convex/lib/borrado.ts b/convex/lib/borrado.ts
+index 4c3fbfb..f07b5ad 100644
+--- a/convex/lib/borrado.ts
++++ b/convex/lib/borrado.ts
+@@ -1,5 +1,6 @@
+ import type { MutationCtx } from "../_generated/server";
+ import type { Doc } from "../_generated/dataModel";
++import { borrarContactos } from "./contactos";
+ 
+ /**
+  * Borra un prospecto y TODAS sus interacciones en la transacción en curso (JOS-80).
+@@ -31,5 +32,7 @@ export async function eliminarProspectoEnCascada(
+   for (const interaccion of interacciones) {
+     await ctx.db.delete(interaccion._id);
+   }
++  // JOS-81: sus filas de contacto (como mucho 2) en la misma transacción, antes del prospecto.
++  await borrarContactos(ctx, prospecto._id);
+   await ctx.db.delete(prospecto._id);
+ }
+diff --git a/convex/lib/bytes.ts b/convex/lib/bytes.ts
+new file mode 100644
+index 0000000..9d33618
+--- /dev/null
++++ b/convex/lib/bytes.ts
+@@ -0,0 +1,10 @@
++/**
++ * Bytes aproximados de un documento (serialización JSON en UTF-8). Basta para DIMENSIONAR
++ * un peor caso o un presupuesto; la cifra AUTORITATIVA la da `getTransactionMetrics()`.
++ *
++ * Vivía en `gateBorrado.ts` (JOS-80); se movió aquí en JOS-81 para reutilizarlo en la guarda
++ * de la resiembra de `seed.ts` (estimación de los bytes que escribirá la fixture).
++ */
++export function bytesDoc(doc: unknown): number {
++  return new TextEncoder().encode(JSON.stringify(doc)).length;
++}
+diff --git a/convex/lib/constants.ts b/convex/lib/constants.ts
+index 0c3a27f..b8e9909 100644
+--- a/convex/lib/constants.ts
++++ b/convex/lib/constants.ts
+@@ -104,3 +104,15 @@ export const MAX_RESUMEN_INTERACCIONES = 500;
+  * longitud de `validacion.ts`— obliga a REMEDIR el gate.
+  */
+ export const MAX_INTERACCIONES_POR_PROSPECTO = 150;
++
++/**
++ * Posibles duplicados (JOS-81): cuántos prospectos DEVUELVE `prospectos.posiblesDuplicados`.
++ */
++export const MAX_DUPLICADOS = 5;
++
++/**
++ * Posibles duplicados (JOS-81): cuántas filas se LEEN de cada índice por valor buscado. No se
++ * recorta a MAX_DUPLICADOS: el orden y el recorte se hacen al final, sobre el conjunto ya
++ * clasificado. La selección es exacta mientras cada valor tenga ≤ 50 coincidencias en el tenant.
++ */
++export const MAX_CANDIDATOS_POR_VALOR = 50;
+diff --git a/convex/lib/contactos.test.ts b/convex/lib/contactos.test.ts
+new file mode 100644
+index 0000000..2006bb3
+--- /dev/null
++++ b/convex/lib/contactos.test.ts
+@@ -0,0 +1,133 @@
++import { describe, expect, it } from "vitest";
++import {
++  normalizarEmail,
++  normalizarTelefono,
++  paresContacto,
++  siguientePasoRelleno,
++  valorContacto,
++} from "./contactos";
++import { LONGITUD_MAX_EMAIL, LONGITUD_MAX_TELEFONO, PAGINA_MAX_FILAS } from "./validacion";
++
++describe("normalizarTelefono (JOS-81 test 1)", () => {
++  it.each(["+34 600 12 31 23", "0034600123123", "34600123123", "600-12-31-23", "600123123"])(
++    "%s → 600123123",
++    (entrada) => {
++      expect(normalizarTelefono(entrada)).toBe("600123123");
++    },
++  );
++
++  it.each(["12345", "abc"])("%s → undefined (menos de 6 dígitos)", (entrada) => {
++    expect(normalizarTelefono(entrada)).toBeUndefined();
++  });
++
++  it("conserva los prefijos que no son de España", () => {
++    expect(normalizarTelefono("+44 20 7946 0958")).toBe("442079460958");
++  });
++
++  it("undefined → undefined", () => {
++    expect(normalizarTelefono(undefined)).toBeUndefined();
++  });
++});
++
++describe("normalizarEmail (JOS-81 test 2)", () => {
++  it("recorta y pasa a minúsculas", () => {
++    expect(normalizarEmail("  Ana@Ejemplo.COM ")).toBe("ana@ejemplo.com");
++  });
++
++  it.each(["", undefined])("%o → undefined", (entrada) => {
++    expect(normalizarEmail(entrada)).toBeUndefined();
++  });
++});
++
++describe("valorContacto: política común de tope (JOS-81 test 2c)", () => {
++  const telefonoMax = "9".repeat(LONGITUD_MAX_TELEFONO);
++  const emailMax = `${"A".repeat(LONGITUD_MAX_EMAIL - "@ejemplo.com".length)}@Ejemplo.com`;
++
++  it("teléfono de exactamente el tope, con o sin espacios exteriores → su normalización", () => {
++    expect(valorContacto("telefono", telefonoMax)).toBe(telefonoMax);
++    expect(valorContacto("telefono", `  ${telefonoMax}  `)).toBe(telefonoMax);
++  });
++
++  it("teléfono de tope + 1 tras el recorte → undefined", () => {
++    expect(valorContacto("telefono", "9".repeat(LONGITUD_MAX_TELEFONO + 1))).toBeUndefined();
++    expect(valorContacto("telefono", ` ${"9".repeat(LONGITUD_MAX_TELEFONO + 1)} `)).toBeUndefined();
++  });
++
++  it("email válido de exactamente el tope rodeado de espacios → su normalización", () => {
++    expect(emailMax).toHaveLength(LONGITUD_MAX_EMAIL);
++    expect(valorContacto("email", ` ${emailMax} `)).toBe(emailMax.toLowerCase());
++  });
++
++  it("email de tope + 1 tras el recorte → undefined", () => {
++    expect(valorContacto("email", ` a${emailMax} `)).toBeUndefined();
++  });
++
++  it.each([undefined, "  "])("%o → undefined en los dos tipos", (entrada) => {
++    expect(valorContacto("telefono", entrada)).toBeUndefined();
++    expect(valorContacto("email", entrada)).toBeUndefined();
++  });
++
++  it("paresContacto cuenta los omitidos por tope, no los vacíos ni los cortos", () => {
++    expect(paresContacto({ telefono: "9".repeat(26), email: "  " })).toEqual({ pares: [], omitidos: 1 });
++    expect(paresContacto({ telefono: "123", email: `a${emailMax}` })).toEqual({ pares: [], omitidos: 1 });
++    expect(paresContacto({ telefono: "+34 600 12 31 23", email: "Ana@B.co" })).toEqual({
++      pares: [
++        { tipo: "telefono", valor: "600123123" },
++        { tipo: "email", valor: "ana@b.co" },
++      ],
++      omitidos: 0,
++    });
++  });
++});
++
++describe("siguientePasoRelleno (JOS-81 test 2b)", () => {
++  const actual = { cursor: "c-entrada", numItems: 100, ejecucionId: "T-abc" };
++
++  it("SplitRequired con isDone → reintentar desde el MISMO cursor con la mitad, nunca terminar", () => {
++    const paso = siguientePasoRelleno({ pageStatus: "SplitRequired", isDone: true, continueCursor: "c-sale" }, actual);
++    expect(paso).toEqual({
++      accion: "reintentar",
++      procesar: false,
++      siguiente: { cursor: "c-entrada", numItems: 50, ejecucionId: "T-abc" },
++    });
++  });
++
++  it("SplitRequired con cursor nulo conserva el null", () => {
++    const paso = siguientePasoRelleno(
++      { pageStatus: "SplitRequired", isDone: false, continueCursor: "c-sale" },
++      { ...actual, cursor: null, numItems: 7 },
++    );
++    expect(paso).toMatchObject({ accion: "reintentar", siguiente: { cursor: null, numItems: 3 } });
++  });
++
++  it("SplitRequired con numItems 1 → lanza", () => {
++    expect(() =>
++      siguientePasoRelleno(
++        { pageStatus: "SplitRequired", isDone: false, continueCursor: "c" },
++        { ...actual, numItems: 1 },
++      ),
++    ).toThrow(/numItems = 1/);
++  });
++
++  it.each(["SplitRecommended", null, undefined])(
++    "página completa (%o) sin terminar → seguir con continueCursor y PAGINA_MAX_FILAS",
++    (pageStatus) => {
++      const paso = siguientePasoRelleno(
++        { pageStatus, isDone: false, continueCursor: "c-sale" },
++        { ...actual, numItems: 25 },
++      );
++      expect(paso).toEqual({
++        accion: "seguir",
++        procesar: true,
++        siguiente: { cursor: "c-sale", numItems: PAGINA_MAX_FILAS, ejecucionId: "T-abc" },
++      });
++    },
++  );
++
++  it.each(["SplitRecommended", null])("página completa (%o) con isDone → terminar", (pageStatus) => {
++    expect(siguientePasoRelleno({ pageStatus, isDone: true, continueCursor: "c" }, actual)).toEqual({
++      accion: "terminar",
++      procesar: true,
++    });
++  });
++});
+diff --git a/convex/lib/contactos.ts b/convex/lib/contactos.ts
+new file mode 100644
+index 0000000..7b0987d
+--- /dev/null
++++ b/convex/lib/contactos.ts
+@@ -0,0 +1,210 @@
++import type { MutationCtx } from "../_generated/server";
++import type { Id } from "../_generated/dataModel";
++import { LONGITUD_MAX_EMAIL, LONGITUD_MAX_TELEFONO, PAGINA_MAX_FILAS } from "./validacion";
++
++/**
++ * Detección de posibles duplicados (JOS-81, parte A): normalización de teléfono y email y
++ * mantenimiento de la tabla derivada `contactosProspecto`.
++ *
++ * La tabla es DERIVADA de `prospectos.telefono` / `prospectos.email`: el documento del
++ * prospecto es la fuente de verdad y la tabla solo sirve para encontrar candidatos por índice
++ * sin leer la base entera. Por eso TODA vía que escriba `telefono` o `email` de un prospecto
++ * debe llamar a `insertarContactos` (prospecto recién insertado) o a `sincronizarContactos`
++ * (prospecto que ya existía), y toda vía que borre un prospecto debe llamar a
++ * `borrarContactos`. Hoy son: `prospectos.crear`, `prospectos.actualizar`,
++ * `prospectos.rellenarContactos`, `lib/borrado.ts` (eliminar y gate de borrado), `seed.ts` y
++ * `gateBorrado.sembrarPeorCaso` (este último inserta las filas a mano, ver allí).
++ */
++
++export type TipoContacto = "telefono" | "email";
++
++/** Por debajo de esta cantidad de dígitos un teléfono no se indexa ni se compara. */
++export const MIN_DIGITOS_TELEFONO = 6;
++
++/** Email normalizado: trim y minúsculas; vacío → `undefined`. Se aplica sobre un valor ya validado. */
++export function normalizarEmail(email: string | undefined): string | undefined {
++  if (email === undefined) return undefined;
++  const limpio = email.trim().toLowerCase();
++  return limpio === "" ? undefined : limpio;
++}
++
++/**
++ * Teléfono normalizado: solo dígitos, sin el prefijo de España (`0034` con 13 dígitos o `34`
++ * con 11). ⚠ Con menos de MIN_DIGITOS_TELEFONO dígitos → `undefined` (evita falsos positivos
++ * con valores basura). Los prefijos de otros países se conservan tal cual.
++ */
++export function normalizarTelefono(tel: string | undefined): string | undefined {
++  if (tel === undefined) return undefined;
++  let digitos = tel.replace(/\D/g, "");
++  if (digitos.startsWith("0034") && digitos.length === 13) digitos = digitos.slice(4);
++  else if (digitos.startsWith("34") && digitos.length === 11) digitos = digitos.slice(2);
++  return digitos.length < MIN_DIGITOS_TELEFONO ? undefined : digitos;
++}
++
++const TOPE: Record<TipoContacto, number> = {
++  telefono: LONGITUD_MAX_TELEFONO,
++  email: LONGITUD_MAX_EMAIL,
++};
++
++/** Resultado detallado de aplicar la política de tope: si el valor se omitió POR TOPE. */
++function evaluarContacto(tipo: TipoContacto, crudo: string | undefined): { valor?: string; omitido: boolean } {
++  if (crudo === undefined) return { omitido: false };
++  const limpio = crudo.trim();
++  if (limpio === "") return { omitido: false };
++  // Mismo orden que `textoOpcionalAcotado` / `emailOpcional`: recortar y LUEGO medir. Así
++  // ningún valor que admita la validación actual queda fuera.
++  if (limpio.length > TOPE[tipo]) return { omitido: true };
++  const valor = tipo === "telefono" ? normalizarTelefono(limpio) : normalizarEmail(limpio);
++  return { valor, omitido: false };
++}
++
++/**
++ * ⚠ Política común de tope (JOS-81 §2.1). La usan búsqueda, mantenimiento y relleno, así que
++ * los tres coinciden por construcción. Un valor que, ya recortado, supera el tope de su campo
++ * (posible en prospectos anteriores a JOS-24) NO se indexa, NO se busca y NO cuenta como
++ * coincidencia: devuelve `undefined`, sin lanzar.
++ */
++export function valorContacto(tipo: TipoContacto, crudo: string | undefined): string | undefined {
++  return evaluarContacto(tipo, crudo).valor;
++}
++
++export interface Contacto {
++  telefono?: string;
++  email?: string;
++}
++
++export interface ParContacto {
++  tipo: TipoContacto;
++  valor: string;
++}
++
++/** Pares (tipo, valor) que deben existir para un contacto, y cuántos se omitieron por tope. */
++export function paresContacto(contacto: Contacto): { pares: ParContacto[]; omitidos: number } {
++  const pares: ParContacto[] = [];
++  let omitidos = 0;
++  for (const tipo of ["telefono", "email"] as const) {
++    const r = evaluarContacto(tipo, contacto[tipo]);
++    if (r.omitido) omitidos++;
++    if (r.valor !== undefined) pares.push({ tipo, valor: r.valor });
++  }
++  return { pares, omitidos };
++}
++
++type CtxDb = Pick<MutationCtx, "db">;
++
++/**
++ * Inserta las filas de un prospecto RECIÉN INSERTADO en esta misma transacción.
++ *
++ * PRECONDICIÓN: el prospecto no tiene filas (por construcción, acaba de nacer). Por eso esta
++ * función NO HACE NINGUNA LECTURA (ni `get` ni consulta de índice): la guarda de lectura de la
++ * resiembra de `seed.ts` depende de ello. Para un prospecto que ya existía, usar
++ * `sincronizarContactos`. Devuelve cuántos valores se omitieron por tope.
++ */
++export async function insertarContactos(
++  ctx: CtxDb,
++  usuarioId: string,
++  prospectoId: Id<"prospectos">,
++  contacto: Contacto,
++): Promise<number> {
++  const { pares, omitidos } = paresContacto(contacto);
++  for (const { tipo, valor } of pares) {
++    await ctx.db.insert("contactosProspecto", { usuarioId, prospectoId, tipo, valor });
++  }
++  return omitidos;
++}
++
++/**
++ * Deja las filas de un prospecto que YA EXISTÍA iguales a las que corresponden a `contacto`
++ * (valores finales, en memoria). Lee las actuales por `by_prospecto` —como mucho 2 por
++ * construcción—, borra las que sobran e inserta las que faltan. Idempotente. Devuelve cuántos
++ * valores se omitieron por tope.
++ */
++export async function sincronizarContactos(
++  ctx: CtxDb,
++  usuarioId: string,
++  prospectoId: Id<"prospectos">,
++  contacto: Contacto,
++): Promise<number> {
++  const { pares, omitidos } = paresContacto(contacto);
++  const clave = (tipo: string, valor: string) => `${tipo}\u0000${valor}`;
++  const pendientes = new Map(pares.map((p) => [clave(p.tipo, p.valor), p]));
++  const actuales = await ctx.db
++    .query("contactosProspecto")
++    .withIndex("by_prospecto", (q) => q.eq("prospectoId", prospectoId))
++    .collect();
++  for (const fila of actuales) {
++    const k = clave(fila.tipo, fila.valor);
++    if (fila.usuarioId === usuarioId && pendientes.has(k)) {
++      pendientes.delete(k); // ya está; una segunda fila igual cae en la rama de borrado
++    } else {
++      await ctx.db.delete(fila._id);
++    }
++  }
++  for (const { tipo, valor } of pendientes.values()) {
++    await ctx.db.insert("contactosProspecto", { usuarioId, prospectoId, tipo, valor });
++  }
++  return omitidos;
++}
++
++/** Borra las filas de un prospecto (como mucho 2). Se llama antes de borrar el prospecto. */
++export async function borrarContactos(ctx: CtxDb, prospectoId: Id<"prospectos">): Promise<void> {
++  const filas = await ctx.db
++    .query("contactosProspecto")
++    .withIndex("by_prospecto", (q) => q.eq("prospectoId", prospectoId))
++    .collect();
++  for (const fila of filas) {
++    await ctx.db.delete(fila._id);
++  }
++}
++
++/* ── Relleno de los existentes (JOS-81 §2.5) ─────────────────────────────────── */
++
++export type AccionRelleno = "reintentar" | "seguir" | "terminar";
++
++export interface ArgsLoteRelleno {
++  cursor: string | null;
++  numItems: number;
++  ejecucionId: string;
++}
++
++export type PasoRelleno =
++  | { accion: "reintentar"; procesar: false; siguiente: ArgsLoteRelleno }
++  | { accion: "seguir"; procesar: true; siguiente: ArgsLoteRelleno }
++  | { accion: "terminar"; procesar: true };
++
++/**
++ * Decide qué hace un lote del relleno con la página que ha leído. Pura, para probar la cota sin
++ * depender de que convex-test la reproduzca.
++ *
++ * - `SplitRequired` (página posiblemente INCOMPLETA): no se procesa ni se avanza; se repite
++ *   desde el MISMO cursor con la mitad de filas. Con `numItems` 1 lanza: el lote se revierte y
++ *   no sale TERMINADO. `TERMINADO` nunca sale de una página con `SplitRequired`.
++ * - Página completa (`null` o `SplitRecommended`) sin terminar: se procesa y se sigue desde
++ *   `continueCursor` con `PAGINA_MAX_FILAS`.
++ * - Página completa e `isDone`: se procesa y se termina.
++ *
++ * El `ejecucionId` se propaga sin cambiarlo en los argumentos del siguiente lote.
++ */
++export function siguientePasoRelleno(
++  resultado: { pageStatus?: string | null; isDone: boolean; continueCursor: string },
++  actual: ArgsLoteRelleno,
++): PasoRelleno {
++  if (resultado.pageStatus === "SplitRequired") {
++    if (actual.numItems <= 1) {
++      throw new Error("rellenarContactos: la página sigue pidiendo partirse con numItems = 1");
++    }
++    return {
++      accion: "reintentar",
++      procesar: false,
++      siguiente: { cursor: actual.cursor, numItems: Math.floor(actual.numItems / 2), ejecucionId: actual.ejecucionId },
++    };
++  }
++  if (!resultado.isDone) {
++    return {
++      accion: "seguir",
++      procesar: true,
++      siguiente: { cursor: resultado.continueCursor, numItems: PAGINA_MAX_FILAS, ejecucionId: actual.ejecucionId },
++    };
++  }
++  return { accion: "terminar", procesar: true };
++}
+diff --git a/convex/prospectos.ts b/convex/prospectos.ts
+index f4dcd64..9b45f25 100644
+--- a/convex/prospectos.ts
++++ b/convex/prospectos.ts
+@@ -1,8 +1,16 @@
+-import { mutation, query } from "./_generated/server";
++import { internalMutation, mutation, query } from "./_generated/server";
++import { internal } from "./_generated/api";
+ import { v } from "convex/values";
+ import { paginationOptsValidator, paginationResultValidator } from "convex/server";
+ import type { Doc, Id } from "./_generated/dataModel";
+-import { MAX_ACTIVIDAD, MAX_PIPELINE } from "./lib/constants";
++import { MAX_ACTIVIDAD, MAX_CANDIDATOS_POR_VALOR, MAX_DUPLICADOS, MAX_PIPELINE } from "./lib/constants";
++import {
++  insertarContactos,
++  siguientePasoRelleno,
++  sincronizarContactos,
++  valorContacto,
++  type TipoContacto,
++} from "./lib/contactos";
+ import { APP_TZ, diffCalendarDays, ventanaDia } from "./lib/fecha";
+ import { calcularFechaProximoSeguimiento, esTerminal, seguimientoTrasCambioEtapa } from "./lib/seguimiento";
+ import { requireUsuario } from "./lib/usuario";
+@@ -13,6 +21,7 @@ import {
+   LONGITUD_MAX_COMO_SE_CONOCIO,
+   LONGITUD_MAX_NOMBRE,
+   LONGITUD_MAX_TELEFONO,
++  PAGINA_MAX_FILAS,
+   conLimites,
+   emailOpcional,
+   fechaAcordadaValidada,
+@@ -309,6 +318,8 @@ export const crear = mutation({
+       ...(fechaProximoSeguimiento !== undefined ? { fechaProximoSeguimiento } : {}),
+       ...(prioridad !== undefined ? { prioridad } : {}),
+     });
++    // JOS-81: filas de contacto con los valores YA validados, en memoria (sin releer).
++    await insertarContactos(ctx, usuarioId, id, { telefono, email });
+     return toProspectoPublico((await ctx.db.get(id))!);
+   },
+ });
+@@ -383,10 +394,179 @@ export const actualizar = mutation({
+     if (args.prioridad !== undefined) patch.prioridad = prioridadAPersistir(args.prioridad);
+ 
+     await ctx.db.patch(doc._id, patch);
++    // JOS-81: solo si se tocó el contacto. Valores FINALES calculados en memoria: el del patch
++    // si se envió (vaciar con "" lo deja en undefined y borra su fila), si no el del documento.
++    if (args.telefono !== undefined || args.email !== undefined) {
++      await sincronizarContactos(ctx, usuarioId, doc._id, {
++        telefono: "telefono" in patch ? patch.telefono : doc.telefono,
++        email: "email" in patch ? patch.email : doc.email,
++      });
++    }
+     return toProspectoPublico((await ctx.db.get(doc._id))!);
+   },
+ });
+ 
++/**
++ * Posibles duplicados (JOS-81, parte A). Prospectos del usuario con el mismo teléfono o el
++ * mismo email NORMALIZADOS. Pensada para `useQuery` reactivo (parte B): NO lanza por entradas
++ * raras; un valor que, ya recortado, supera su tope se ignora como si no se hubiera enviado
++ * (`valorContacto`, la misma política que decide qué se indexa).
++ *
++ * Lectura acotada: como mucho MAX_CANDIDATOS_POR_VALOR filas de índice por valor y un `get` por
++ * candidato distinto (≤ 100). `coincide` se calcula sobre el DOCUMENTO (fuente de verdad), no
++ * sobre la pertenencia a lo leído, así que el motivo es exacto para toda ficha devuelta.
++ * Orden: los que coinciden por los dos primero, luego nombre, antigüedad e id; se recorta a
++ * MAX_DUPLICADOS solo al final.
++ */
++export const posiblesDuplicados = query({
++  args: { telefono: v.optional(v.string()), email: v.optional(v.string()) },
++  returns: v.array(
++    v.object({
++      id: v.id("prospectos"),
++      nombre: v.string(),
++      coincide: v.array(v.union(v.literal("telefono"), v.literal("email"))),
++    }),
++  ),
++  handler: async (ctx, args) => {
++    const usuarioId = await requireUsuario(ctx);
++    const buscados: Record<TipoContacto, string | undefined> = {
++      telefono: valorContacto("telefono", args.telefono),
++      email: valorContacto("email", args.email),
++    };
++
++    const ids = new Set<Id<"prospectos">>();
++    for (const tipo of ["telefono", "email"] as const) {
++      const valor = buscados[tipo];
++      if (valor === undefined) continue;
++      const filas = await ctx.db
++        .query("contactosProspecto")
++        .withIndex("by_usuario_tipo_valor", (q) => q.eq("usuarioId", usuarioId).eq("tipo", tipo).eq("valor", valor))
++        .take(MAX_CANDIDATOS_POR_VALOR);
++      for (const fila of filas) ids.add(fila.prospectoId);
++    }
++
++    const candidatos: { doc: Doc<"prospectos">; coincide: TipoContacto[] }[] = [];
++    for (const id of ids) {
++      const doc = await ctx.db.get(id);
++      if (doc === null || doc.usuarioId !== usuarioId) continue; // defensa
++      const coincide: TipoContacto[] = [];
++      for (const tipo of ["telefono", "email"] as const) {
++        const buscado = buscados[tipo];
++        if (buscado !== undefined && valorContacto(tipo, doc[tipo]) === buscado) coincide.push(tipo);
++      }
++      if (coincide.length === 0) continue; // defensa: el documento manda sobre el índice
++      candidatos.push({ doc, coincide });
++    }
++
++    candidatos.sort(
++      (a, b) =>
++        b.coincide.length - a.coincide.length ||
++        a.doc.nombre.localeCompare(b.doc.nombre, "es") ||
++        a.doc._creationTime - b.doc._creationTime ||
++        (a.doc._id < b.doc._id ? -1 : a.doc._id > b.doc._id ? 1 : 0),
++    );
++    return candidatos
++      .slice(0, MAX_DUPLICADOS)
++      .map(({ doc, coincide }) => ({ id: doc._id, nombre: doc.nombre, coincide }));
++  },
++});
++
++/** Entero no negativo (o ausente), para los acumulados del relleno. */
++function enteroNoNegativo(valor: number | undefined, campo: string): number {
++  if (valor === undefined) return 0;
++  if (!Number.isInteger(valor) || valor < 0) {
++    throw new Error(`rellenarContactos: ${campo} debe ser un entero no negativo`);
++  }
++  return valor;
++}
++
++type AccionRelleno = "reintentar" | "seguir" | "terminar";
++const accionRellenoValidator = v.union(v.literal("reintentar"), v.literal("seguir"), v.literal("terminar"));
++
++/**
++ * Relleno de `contactosProspecto` para los prospectos que ya existían (JOS-81 §2.5). INTERNA:
++ * se lanza UNA vez tras el despliegue desde el panel de Convex con `{}` y se reprograma sola.
++ *
++ * - Recorre `prospectos` de TODOS los usuarios por páginas acotadas por filas y bytes
++ *   (`conLimites`). Qué hacer con cada página lo decide `siguientePasoRelleno`: una página
++ *   `SplitRequired` no se procesa ni avanza el cursor; se repite con la mitad de filas.
++ * - Idempotente (`sincronizarContactos`): relanzar con `{}` repasa sin duplicar.
++ * - Cada cadena tiene su `ejecucionId`: lo genera el primer lote si no viene y cada
++ *   reprogramación lo propaga sin cambiarlo. Toda llamada lo devuelve, para que el operador
++ *   anote el de SU clic. El log solo lleva recuentos, el id y el cursor opaco: ningún dato
++ *   personal. El relleno ha terminado solo si aparece `TERMINADO` con ese mismo id.
++ * - Los valores históricos fuera de tope no se indexan y se cuentan en `omitidos`.
++ */
++export const rellenarContactos = internalMutation({
++  args: {
++    cursor: v.optional(v.union(v.string(), v.null())),
++    procesadosAntes: v.optional(v.number()),
++    omitidosAntes: v.optional(v.number()),
++    numItems: v.optional(v.number()),
++    ejecucionId: v.optional(v.string()),
++  },
++  returns: v.object({
++    ejecucionId: v.string(),
++    accion: accionRellenoValidator,
++    total: v.number(),
++    omitidos: v.number(),
++  }),
++  // Tipo de retorno anotado a mano: referenciar `internal.prospectos` dentro del propio módulo
++  // crea un ciclo de inferencia (TS7022, mismo caso que gateBorrado.ts).
++  handler: async (
++    ctx,
++    args,
++  ): Promise<{ ejecucionId: string; accion: AccionRelleno; total: number; omitidos: number }> => {
++    const numItems = args.numItems ?? PAGINA_MAX_FILAS;
++    if (!Number.isInteger(numItems) || numItems < 1 || numItems > PAGINA_MAX_FILAS) {
++      throw new Error(`rellenarContactos: numItems debe ser un entero entre 1 y ${PAGINA_MAX_FILAS}`);
++    }
++    const procesadosAntes = enteroNoNegativo(args.procesadosAntes, "procesadosAntes");
++    const omitidosAntes = enteroNoNegativo(args.omitidosAntes, "omitidosAntes");
++    const cursor = args.cursor ?? null;
++
++    // Primer lote de una cadena nueva: id propio. El prefijo del instante ayuda a leer el log;
++    // el sufijo aleatorio evita que dos inicios en el mismo milisegundo compartan id.
++    const nuevaCadena = args.ejecucionId === undefined;
++    const ejecucionId = args.ejecucionId ?? `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
++
++    const resultado = await ctx.db.query("prospectos").paginate(conLimites({ cursor, numItems }));
++    const paso = siguientePasoRelleno(resultado, { cursor, numItems, ejecucionId });
++
++    if (nuevaCadena) console.log(`rellenarContactos: ejecucion ${ejecucionId}, INICIO`);
++
++    if (paso.accion === "reintentar") {
++      await ctx.scheduler.runAfter(0, internal.prospectos.rellenarContactos, {
++        ...paso.siguiente,
++        procesadosAntes,
++        omitidosAntes,
++      });
++      console.log(`rellenarContactos: ejecucion ${ejecucionId}, reintento, numItems ${paso.siguiente.numItems}`);
++      return { ejecucionId, accion: paso.accion, total: procesadosAntes, omitidos: omitidosAntes };
++    }
++
++    let omitidos = omitidosAntes;
++    for (const doc of resultado.page) {
++      omitidos += await sincronizarContactos(ctx, doc.usuarioId, doc._id, { telefono: doc.telefono, email: doc.email });
++    }
++    const total = procesadosAntes + resultado.page.length;
++
++    if (paso.accion === "seguir") {
++      await ctx.scheduler.runAfter(0, internal.prospectos.rellenarContactos, {
++        ...paso.siguiente,
++        procesadosAntes: total,
++        omitidosAntes: omitidos,
++      });
++      console.log(
++        `rellenarContactos: ejecucion ${ejecucionId}, lote ${resultado.page.length}, total ${total}, omitidos ${omitidos}, cursor ${resultado.continueCursor}`,
++      );
++    } else {
++      console.log(`rellenarContactos: ejecucion ${ejecucionId}, TERMINADO, total ${total}, omitidos ${omitidos}`);
++    }
++    return { ejecucionId, accion: paso.accion, total, omitidos };
++  },
++});
++
+ /**
+  * PATCH /prospectos/:id/etapa (JOS-13). Recalcula el seguimiento con la nueva
+  * etapa y la referencia fechaUltimoContacto ?? fechaAlta (caso 4 de JOS-8,
+diff --git a/convex/schema.ts b/convex/schema.ts
+index 334f9c5..2465e14 100644
+--- a/convex/schema.ts
++++ b/convex/schema.ts
+@@ -122,4 +122,22 @@ export default defineSchema({
+     // habría que iterar prospecto a prospecto. Este índice es lo que hace posible
+     // la actividad del período y la serie del gráfico con UNA lectura acotada.
+     .index("by_usuario_fecha", ["usuarioId", "fecha"]),
++
++  // JOS-81 (parte A): contactos NORMALIZADOS de cada prospecto, para detectar posibles
++  // duplicados por índice sin leer la base entera. Tabla aparte y no dos campos en
++  // `prospectos` (decisión del CEO, «APRUEBO I6NA opción 1»): el test de presupuesto del
++  // Resumen (resumen.test.ts) deja unos 45 B de holgura por documento y un email normalizado
++  // ocupa hasta ~760 B; ninguna lectura agregada (Resumen, Pipeline, Actividad) toca esta tabla.
++  // Es DERIVADA de prospectos.telefono/email (la fuente de verdad sigue siendo el prospecto):
++  // toda vía que escriba esos campos o borre un prospecto debe mantenerla con los helpers de
++  // convex/lib/contactos.ts. `usuarioId` está denormalizado, como en `interacciones`, para que
++  // la búsqueda quede aislada por tenant desde el prefijo del índice.
++  contactosProspecto: defineTable({
++    usuarioId: v.string(),
++    prospectoId: v.id("prospectos"),
++    tipo: v.union(v.literal("telefono"), v.literal("email")),
++    valor: v.string(), // normalizado (convex/lib/contactos.ts, valorContacto)
++  })
++    .index("by_usuario_tipo_valor", ["usuarioId", "tipo", "valor"])
++    .index("by_prospecto", ["prospectoId"]),
+ });
+diff --git a/convex/seed.test.ts b/convex/seed.test.ts
+index 6529a27..ba19ff1 100644
+--- a/convex/seed.test.ts
++++ b/convex/seed.test.ts
+@@ -2,7 +2,9 @@
+ import { convexTest, type TestConvex } from "convex-test";
+ import { beforeEach, describe, expect, it } from "vitest";
+ import { internal } from "./_generated/api";
++import type { Id } from "./_generated/dataModel";
+ import { calcularFechaProximoSeguimiento } from "./lib/seguimiento";
++import { LONGITUD_MAX_EMAIL, LONGITUD_MAX_TELEFONO } from "./lib/validacion";
+ import schema from "./schema";
+ 
+ const modules = import.meta.glob(["./**/*.{js,ts}", "!./**/*.test.ts", "!./**/*.d.ts"]);
+@@ -120,6 +122,13 @@ describe("seed · limpieza con cascada", () => {
+     expect(await t.run((ctx) => ctx.db.query("interacciones").collect())).toEqual([]);
+   });
+ 
++  it("empty tras populated tampoco deja filas de contacto (JOS-81)", async () => {
++    const t = nuevoTest();
++    await sembrar(t, "populated");
++    await sembrar(t, "empty");
++    expect(await t.run((ctx) => ctx.db.query("contactosProspecto").collect())).toEqual([]);
++  });
++
+   it("la limpieza es del tenant sembrado: no toca los datos de otro usuario", async () => {
+     const t = nuevoTest();
+     await sembrar(t, "populated", TENANT_B);
+@@ -136,3 +145,181 @@ describe("seed · limpieza con cascada", () => {
+     expect(interacciones.every((i) => i.usuarioId === TENANT_B)).toBe(true);
+   });
+ });
++
++/* ── JOS-81 (test 9): filas de contacto y guarda de la resiembra ─────────────── */
++
++const MENSAJE_GUARDA = "seed: el tenant tiene demasiados datos para resembrar en una transacción; usa un tenant nuevo";
++
++/** Con los límites por defecto de Convex activados: sin esta opción convex-test no los aplica. */
++function conLimitesConvex(): TestConvex<typeof schema> {
++  return convexTest({ schema, modules, transactionLimits: true });
++}
++
++function contactosDe(t: TestConvex<typeof schema>, usuarioId: string) {
++  return t.run((ctx) =>
++    ctx.db
++      .query("contactosProspecto")
++      .withIndex("by_usuario_tipo_valor", (q) => q.eq("usuarioId", usuarioId))
++      .collect(),
++  );
++}
++
++describe("seed · filas de contacto (JOS-81)", () => {
++  it("populated deja exactamente las 2 filas de Carlos Vega, normalizadas; resembrar no deja huérfanas", async () => {
++    const t = nuevoTest();
++    const comprobar = async () => {
++      const prospectos = await t.run((ctx) => ctx.db.query("prospectos").collect());
++      const carlos = prospectos.find((p) => p.nombre === "Carlos Vega");
++      expect(carlos).toBeDefined();
++      const filas = await t.run((ctx) => ctx.db.query("contactosProspecto").collect());
++      expect(
++        filas
++          .map((f) => ({ usuarioId: f.usuarioId, prospectoId: f.prospectoId, tipo: f.tipo, valor: f.valor }))
++          .sort((a, b) => a.tipo.localeCompare(b.tipo)),
++      ).toEqual([
++        { usuarioId: TENANT_A, prospectoId: carlos!._id, tipo: "email", valor: "carlos.vega@ejemplo.com" },
++        { usuarioId: TENANT_A, prospectoId: carlos!._id, tipo: "telefono", valor: "600123123" },
++      ]);
++    };
++    const r = await sembrar(t, "populated");
++    expect(r.insertados).toBe(7);
++    await comprobar();
++    await sembrar(t, "populated");
++    await comprobar();
++    await sembrar(t, "empty");
++    expect(await t.run((ctx) => ctx.db.query("contactosProspecto").collect())).toEqual([]);
++  });
++
++  it(
++    "resembrar resumen sobre sí mismo cabe con los límites de Convex: 2.402 filas, sin huérfanas, y respeta a otro tenant",
++    async () => {
++      const t = conLimitesConvex();
++      await sembrar(t, "populated", TENANT_B);
++      const deB = await contactosDe(t, TENANT_B);
++      expect(deB).toHaveLength(2);
++
++      const resumen = () =>
++        t.mutation(internal.seed.seed, { scenario: "resumen", usuarioId: TENANT_A, dayKey: DAY_KEY });
++      await resumen();
++      await resumen();
++
++      const filas = await contactosDe(t, TENANT_A);
++      expect(filas).toHaveLength(2402);
++      const emailEsperado = `${"x".repeat(LONGITUD_MAX_EMAIL - "@ejemplo.com".length)}@ejemplo.com`;
++      const telefonos = filas.filter((f) => f.tipo === "telefono");
++      const emails = filas.filter((f) => f.tipo === "email");
++      expect(telefonos).toHaveLength(1201);
++      expect(emails).toHaveLength(1201);
++      expect(telefonos.every((f) => f.valor === "9".repeat(LONGITUD_MAX_TELEFONO))).toBe(true);
++      expect(emails.every((f) => f.valor === emailEsperado)).toBe(true);
++
++      // Ninguna huérfana: cada fila apunta a un prospecto vivo del tenant, uno por prospecto y tipo.
++      const vivos = new Set(
++        (
++          await t.run((ctx) =>
++            ctx.db
++              .query("prospectos")
++              .withIndex("by_usuario", (q) => q.eq("usuarioId", TENANT_A))
++              .collect(),
++          )
++        ).map((p) => p._id),
++      );
++      expect(vivos.size).toBe(1201);
++      expect(filas.every((f) => vivos.has(f.prospectoId))).toBe(true);
++      expect(new Set(telefonos.map((f) => f.prospectoId)).size).toBe(1201);
++      expect(new Set(emails.map((f) => f.prospectoId)).size).toBe(1201);
++
++      // El otro tenant conserva las suyas (limpieza por prefijo usuarioId).
++      expect(await contactosDe(t, TENANT_B)).toEqual(deB);
++    },
++    120_000,
++  );
++});
++
++describe("seed · guarda de la resiembra por documentos y bytes (JOS-81 §2.3)", () => {
++  it("(i) por escrituras: lanza el mensaje de la guarda y el tenant queda intacto", async () => {
++    const t = conLimitesConvex();
++    const N = 12_000;
++    await t.run(async (ctx) => {
++      const pid = await ctx.db.insert("prospectos", {
++        usuarioId: TENANT_A,
++        nombre: "Grande",
++        comoSeConocio: "t",
++        canalContactoPreferido: "phone",
++        etapaActual: "contacted",
++        fechaAlta: 1,
++      });
++      for (let i = 0; i < N; i++) {
++        await ctx.db.insert("interacciones", {
++          usuarioId: TENANT_A, prospectoId: pid, fecha: i, tipo: "message", resultado: "thinking", queOcurrio: "x",
++        });
++      }
++    });
++    await expect(sembrar(t, "populated")).rejects.toThrow(MENSAJE_GUARDA);
++    const quedan = await t.run(async (ctx) => ({
++      p: (await ctx.db.query("prospectos").collect()).length,
++      i: (await ctx.db.query("interacciones").collect()).length,
++    }));
++    expect(quedan).toEqual({ p: 1, i: N });
++  }, 120_000);
++
++  /** Texto de 2.000 caracteres de 3 bytes: dos por interacción ≈ 12.000 B, dentro del tope de longitud. */
++  const TEXTO_3B = "一".repeat(2000);
++
++  async function sembrarPesado(t: TestConvex<typeof schema>, prospectos: number, porProspecto: number) {
++    const ids: Id<"prospectos">[] = [];
++    // Un `t.run` por prospecto: con límites activos el propio `t.run` también los aplica.
++    for (let p = 0; p < prospectos; p++) {
++      ids.push(
++        await t.run(async (ctx) => {
++          const pid = await ctx.db.insert("prospectos", {
++            usuarioId: TENANT_A,
++            nombre: `Pesado ${p}`,
++            comoSeConocio: "t",
++            canalContactoPreferido: "phone",
++            etapaActual: "contacted",
++            fechaAlta: 1,
++          });
++          for (let i = 0; i < porProspecto; i++) {
++            await ctx.db.insert("interacciones", {
++              usuarioId: TENANT_A, prospectoId: pid, fecha: i, tipo: "message", resultado: "thinking",
++              queOcurrio: TEXTO_3B, siguientePasoAcordado: TEXTO_3B,
++            });
++          }
++          return pid;
++        }),
++      );
++    }
++    return ids;
++  }
++
++  /** Lecturas separadas, un `t.run` por prospecto: leerlo todo de una vez superaría el límite. */
++  async function comprobarIntacto(t: TestConvex<typeof schema>, ids: Id<"prospectos">[], porProspecto: number) {
++    for (const id of ids) {
++      const r = await t.run(async (ctx) => ({
++        existe: (await ctx.db.get(id)) !== null,
++        interacciones: (
++          await ctx.db
++            .query("interacciones")
++            .withIndex("by_usuario_prospecto_fecha", (q) => q.eq("usuarioId", TENANT_A).eq("prospectoId", id))
++            .collect()
++        ).length,
++      }));
++      expect(r).toEqual({ existe: true, interacciones: porProspecto });
++    }
++  }
++
++  it("(ii) por bytes con menos de 12.000 escrituras (~8 MiB): mismo mensaje y tenant intacto", async () => {
++    const t = conLimitesConvex();
++    const ids = await sembrarPesado(t, 5, 140);
++    await expect(sembrar(t, "populated")).rejects.toThrow(MENSAJE_GUARDA);
++    await comprobarIntacto(t, ids, 140);
++  }, 120_000);
++
++  it("(ii-b) por encima de 16 MiB de contenido con menos de 12.000 escrituras: mismo mensaje, no el de Convex", async () => {
++    const t = conLimitesConvex();
++    const ids = await sembrarPesado(t, 12, 130);
++    await expect(sembrar(t, "populated")).rejects.toThrow(MENSAJE_GUARDA);
++    await comprobarIntacto(t, ids, 130);
++  }, 120_000);
++});
+diff --git a/convex/seed.ts b/convex/seed.ts
+index 29882fc..79d9c82 100644
+--- a/convex/seed.ts
++++ b/convex/seed.ts
+@@ -12,6 +12,31 @@ import {
+   textoObligatorio,
+ } from "./lib/validacion";
+ import { MAX_RESUMEN_INTERACCIONES, MAX_RESUMEN_PROSPECTOS } from "./lib/constants";
++import { insertarContactos, paresContacto } from "./lib/contactos";
++import { bytesDoc } from "./lib/bytes";
++import type { Id } from "./_generated/dataModel";
++
++/**
++ * Guarda de la resiembra (JOS-81 §2.3). Límites de Convex por transacción: 16 MiB leídos y
++ * escritos, 32.000 documentos leídos y 16.000 escritos. Los umbrales dejan margen:
++ * - PRESUPUESTO_LECTURA_SEED: corte de la pre-lectura. `resumen` sobre sí mismo lee ~6,1 MiB.
++ * - MAX_BYTES_LEIDOS_SEED: 2·R (pre-lectura + relectura interna de cada `delete`).
++ * - MAX_DOCUMENTOS_LEIDOS_SEED: 2·N.
++ * - MAX_ESCRITURAS_SEED: borrados + inserciones (`resumen` sobre sí mismo: ~8.208).
++ * - MAX_BYTES_ESCRITOS_SEED: R + bytes estimados de la fixture (borrados contados a tamaño de
++ *   documento, lo conservador).
++ * ⚠ Se mide con `getTransactionMetrics()` y no con una estimación: el umbral es el mismo número
++ * que aplica Convex. El sobrepaso posible (un documento más lo que lea por adelantado al
++ * iterar) lo absorben los 2 MiB de margen.
++ */
++const MiB = 1024 * 1024;
++const PRESUPUESTO_LECTURA_SEED = 7 * MiB;
++const MAX_BYTES_LEIDOS_SEED = 14 * MiB;
++const MAX_DOCUMENTOS_LEIDOS_SEED = 24_000;
++const MAX_ESCRITURAS_SEED = 12_000;
++const MAX_BYTES_ESCRITOS_SEED = 14 * MiB;
++/** Marcador de la longitud de un id de Convex, para estimar bytes antes de tener los ids. */
++const ID_FICTICIO = "x".repeat(32);
+ 
+ type Canal = "phone" | "whatsapp" | "mail" | "instagram" | "otro";
+ 
+@@ -34,7 +59,7 @@ interface Fixture {
+   etapa: Etapa;
+   canal: Canal;
+   comoSeConocio: string;
+-  /** Opcionales; solo el escenario `resumen` los usa, para sembrar el peor caso. */
++  /** Opcionales; `resumen` los usa para sembrar el peor caso y `populated` en un prospecto (JOS-81). */
+   telefono?: string;
+   email?: string;
+   /** Días (calendario) desde el alta hasta el dayKey del seed. */
+@@ -66,8 +91,10 @@ interface Fixture {
+  * argumento en lugar de derivarlo de la sesión: no es invocable desde la app y
+  * las dos guardas la mantienen fuera de producción.
+  *
+- * Atómica: borra prospectos E interacciones de ese tenant (cascada de JOS-7
+- * aplicada donde hay borrado) e inserta el escenario en la misma mutation.
++ * Atómica: borra prospectos, interacciones y filas de contacto (JOS-81) de ese
++ * tenant (cascada de JOS-7 aplicada donde hay borrado) e inserta el escenario en
++ * la misma mutation. Antes de borrar nada, una guarda acotada por documentos y
++ * por bytes comprueba que todo cabe en una transacción; si no, lanza sin escribir.
+  * `dayKey` se deriva UNA vez y los fixtures se calculan relativos a él —
+  * reproducible incluso cerca de medianoche.
+  *
+@@ -110,31 +137,17 @@ export const seed = internalMutation({
+     // DST (23/25 h) porque nunca sale del día civil para horas de mañana.
+     const hora = (haceDias: number, h: number) => medianoche(haceDias) + h * 3_600_000;
+ 
+-    // Limpieza con cascada: primero las interacciones del tenant (prefijo del
+-    // índice), después sus prospectos.
+-    const interaccionesAntiguas = await ctx.db
+-      .query("interacciones")
+-      .withIndex("by_usuario_prospecto_fecha", (q) => q.eq("usuarioId", usuarioId))
+-      .collect();
+-    for (const doc of interaccionesAntiguas) {
+-      await ctx.db.delete(doc._id);
+-    }
+-    const antiguos = await ctx.db
+-      .query("prospectos")
+-      .withIndex("by_usuario", (q) => q.eq("usuarioId", usuarioId))
+-      .collect();
+-    for (const doc of antiguos) {
+-      await ctx.db.delete(doc._id);
+-    }
+-
+     const FIXTURES: Record<typeof args.scenario, Fixture[]> = {
+       empty: [],
+       populated: [
+         // Hoy: new dado de alta ayer (motor: +1 día → hoy), sin contactar aún
+         { nombre: "Marta Ruiz", etapa: "new", canal: "whatsapp", comoSeConocio: "Referido", altaHaceDias: 1 },
+         // Hoy: contacted hace 3 días (motor: +3 → hoy); más antiguo que Marta
++        // JOS-81: con teléfono y email escritos «a mano» para que la siembra ejercite la
++        // normalización (filas "600123123" y "carlos.vega@ejemplo.com").
+         {
+           nombre: "Carlos Vega", etapa: "contacted", canal: "phone", comoSeConocio: "Evento", altaHaceDias: 10,
++          telefono: "+34 600 12 31 23", email: "Carlos.Vega@Ejemplo.COM",
+           interacciones: [
+             { haceDias: 8, tipo: "call", resultado: "thinking", queOcurrio: "Primera llamada tras el evento; pidió tiempo para mirarlo." },
+             { haceDias: 3, tipo: "message", resultado: "interested", queOcurrio: "Le envié el dossier; respondió con interés.", siguientePaso: "Proponer una presentación esta semana" },
+@@ -317,8 +330,10 @@ export const seed = internalMutation({
+       }),
+     };
+ 
+-    let insertados = 0;
+-    for (const f of FIXTURES[args.scenario]) {
++    // ── Preparación en memoria de la fixture (sin tocar la base) ──
++    // Se calcula ANTES de la limpieza porque la guarda necesita F (filas a insertar, contando
++    // las de contacto) y B_F (bytes estimados de lo que se va a escribir).
++    const preparados = FIXTURES[args.scenario].map((f) => {
+       const fechaAlta = hora(f.altaHaceDias, 9);
+       const historial = f.interacciones ?? [];
+       // Invariante (a): el último contacto es la fecha máxima del historial.
+@@ -326,8 +341,7 @@ export const seed = internalMutation({
+       const fechaUltimoContacto = fechas.length > 0 ? Math.max(...fechas) : undefined;
+       // Invariante (b): el seguimiento se deriva de esa misma referencia.
+       const prox = calcularFechaProximoSeguimiento(f.etapa, fechaUltimoContacto ?? fechaAlta);
+-
+-      const prospectoId = await ctx.db.insert("prospectos", {
++      const prospecto = {
+         usuarioId,
+         nombre: f.nombre,
+         comoSeConocio: f.comoSeConocio,
+@@ -339,19 +353,94 @@ export const seed = internalMutation({
+         ...(f.notas !== undefined ? { notas: f.notas } : {}),
+         ...(fechaUltimoContacto !== undefined ? { fechaUltimoContacto } : {}),
+         ...(prox !== undefined ? { fechaProximoSeguimiento: prox } : {}),
+-      });
+-      insertados++;
++      };
++      const interacciones = historial.map((h, i) => ({
++        usuarioId,
++        fecha: fechas[i],
++        tipo: h.tipo,
++        resultado: h.resultado,
++        queOcurrio: h.queOcurrio,
++        ...(h.siguientePaso !== undefined ? { siguientePasoAcordado: h.siguientePaso } : {}),
++      }));
++      const contacto = { telefono: f.telefono, email: f.email };
++      return { prospecto, interacciones, contacto, pares: paresContacto(contacto).pares };
++    });
++
++    // F y B_F. Los campos de sistema y el id del prospecto se cuentan con un marcador de la
++    // longitud de un id real, para no quedarse cortos.
++    const sistema = { _id: ID_FICTICIO, _creationTime: 0 };
++    let filasFixture = 0;
++    let bytesFixture = 0;
++    for (const p of preparados) {
++      filasFixture += 1 + p.interacciones.length + p.pares.length;
++      bytesFixture += bytesDoc({ ...sistema, ...p.prospecto });
++      for (const i of p.interacciones) bytesFixture += bytesDoc({ ...sistema, prospectoId: ID_FICTICIO, ...i });
++      for (const c of p.pares) bytesFixture += bytesDoc({ ...sistema, usuarioId, prospectoId: ID_FICTICIO, ...c });
++    }
++
++    // ── Guarda de la resiembra, por documentos Y por bytes (JOS-81 §2.3) ──
++    // 1. Pre-lectura ACOTADA, antes de borrar nada: se recorren por streaming (sin `collect()`)
++    //    las interacciones, los contactos y los prospectos del tenant guardando SOLO sus `_id`,
++    //    y tras cada documento se consulta la medida autoritativa de Convex. Siempre `.used`:
++    //    cada métrica es un objeto `{ used, remaining }`.
++    const demasiado = () =>
++      new Error("seed: el tenant tiene demasiados datos para resembrar en una transacción; usa un tenant nuevo");
++    const comprobarPreLectura = async () => {
++      const m = await ctx.meta.getTransactionMetrics();
++      const leidos = m.bytesRead.used;
++      const documentos = m.documentsRead.used;
++      if (leidos > PRESUPUESTO_LECTURA_SEED || documentos + filasFixture > MAX_ESCRITURAS_SEED) throw demasiado();
++    };
++    const idsInteracciones: Id<"interacciones">[] = [];
++    for await (const doc of ctx.db
++      .query("interacciones")
++      .withIndex("by_usuario_prospecto_fecha", (q) => q.eq("usuarioId", usuarioId))) {
++      idsInteracciones.push(doc._id);
++      await comprobarPreLectura();
++    }
++    const idsContactos: Id<"contactosProspecto">[] = [];
++    for await (const doc of ctx.db
++      .query("contactosProspecto")
++      .withIndex("by_usuario_tipo_valor", (q) => q.eq("usuarioId", usuarioId))) {
++      idsContactos.push(doc._id);
++      await comprobarPreLectura();
++    }
++    const idsProspectos: Id<"prospectos">[] = [];
++    for await (const doc of ctx.db.query("prospectos").withIndex("by_usuario", (q) => q.eq("usuarioId", usuarioId))) {
++      idsProspectos.push(doc._id);
++      await comprobarPreLectura();
++    }
++
++    // 2. Comprobación completa con lo leído. INVARIANTE: desde aquí la transacción no vuelve a
++    //    LEER nada salvo la relectura interna de cada `delete` (de ahí el 2·R y el 2·N): la
++    //    inserción solo hace `insert` e `insertarContactos`, que no lee. Cualquier lectura que
++    //    se añada después de la pre-lectura (un `get`, una consulta, `sincronizarContactos`)
++    //    debe sumarse a estas cuentas o la guarda deja de ser válida.
++    const R = (await ctx.meta.getTransactionMetrics()).bytesRead.used;
++    const N = idsInteracciones.length + idsContactos.length + idsProspectos.length;
++    if (
++      2 * R > MAX_BYTES_LEIDOS_SEED ||
++      2 * N > MAX_DOCUMENTOS_LEIDOS_SEED ||
++      N + filasFixture > MAX_ESCRITURAS_SEED ||
++      R + bytesFixture > MAX_BYTES_ESCRITOS_SEED
++    ) {
++      throw demasiado();
++    }
+ 
+-      for (let i = 0; i < historial.length; i++) {
+-        await ctx.db.insert("interacciones", {
+-          usuarioId,
+-          prospectoId,
+-          fecha: fechas[i],
+-          tipo: historial[i].tipo,
+-          resultado: historial[i].resultado,
+-          queOcurrio: historial[i].queOcurrio,
+-          ...(historial[i].siguientePaso !== undefined ? { siguientePasoAcordado: historial[i].siguientePaso } : {}),
+-        });
++    // 3. Limpieza con cascada POR `_id` (sin volver a consultar): interacciones, contactos y
++    //    prospectos del tenant, por este orden.
++    for (const id of idsInteracciones) await ctx.db.delete(id);
++    for (const id of idsContactos) await ctx.db.delete(id);
++    for (const id of idsProspectos) await ctx.db.delete(id);
++
++    // 4. Inserción de la fixture. Cero lecturas (ver la invariante de arriba).
++    let insertados = 0;
++    for (const p of preparados) {
++      const prospectoId = await ctx.db.insert("prospectos", p.prospecto);
++      insertados++;
++      await insertarContactos(ctx, usuarioId, prospectoId, p.contacto);
++      for (const i of p.interacciones) {
++        await ctx.db.insert("interacciones", { ...i, prospectoId });
+       }
+     }
+ 

@@ -1,8 +1,16 @@
-import { mutation, query } from "./_generated/server";
+import { internalMutation, mutation, query } from "./_generated/server";
+import { internal } from "./_generated/api";
 import { v } from "convex/values";
 import { paginationOptsValidator, paginationResultValidator } from "convex/server";
 import type { Doc, Id } from "./_generated/dataModel";
-import { MAX_ACTIVIDAD, MAX_PIPELINE } from "./lib/constants";
+import { MAX_ACTIVIDAD, MAX_CANDIDATOS_POR_VALOR, MAX_DUPLICADOS, MAX_PIPELINE } from "./lib/constants";
+import {
+  insertarContactos,
+  siguientePasoRelleno,
+  sincronizarContactos,
+  valorContacto,
+  type TipoContacto,
+} from "./lib/contactos";
 import { APP_TZ, diffCalendarDays, ventanaDia } from "./lib/fecha";
 import { calcularFechaProximoSeguimiento, esTerminal, seguimientoTrasCambioEtapa } from "./lib/seguimiento";
 import { requireUsuario } from "./lib/usuario";
@@ -13,6 +21,7 @@ import {
   LONGITUD_MAX_COMO_SE_CONOCIO,
   LONGITUD_MAX_NOMBRE,
   LONGITUD_MAX_TELEFONO,
+  PAGINA_MAX_FILAS,
   conLimites,
   emailOpcional,
   fechaAcordadaValidada,
@@ -309,6 +318,8 @@ export const crear = mutation({
       ...(fechaProximoSeguimiento !== undefined ? { fechaProximoSeguimiento } : {}),
       ...(prioridad !== undefined ? { prioridad } : {}),
     });
+    // JOS-81: filas de contacto con los valores YA validados, en memoria (sin releer).
+    await insertarContactos(ctx, usuarioId, id, { telefono, email });
     return toProspectoPublico((await ctx.db.get(id))!);
   },
 });
@@ -383,7 +394,176 @@ export const actualizar = mutation({
     if (args.prioridad !== undefined) patch.prioridad = prioridadAPersistir(args.prioridad);
 
     await ctx.db.patch(doc._id, patch);
+    // JOS-81: solo si se tocó el contacto. Valores FINALES calculados en memoria: el del patch
+    // si se envió (vaciar con "" lo deja en undefined y borra su fila), si no el del documento.
+    if (args.telefono !== undefined || args.email !== undefined) {
+      await sincronizarContactos(ctx, usuarioId, doc._id, {
+        telefono: "telefono" in patch ? patch.telefono : doc.telefono,
+        email: "email" in patch ? patch.email : doc.email,
+      });
+    }
     return toProspectoPublico((await ctx.db.get(doc._id))!);
+  },
+});
+
+/**
+ * Posibles duplicados (JOS-81, parte A). Prospectos del usuario con el mismo teléfono o el
+ * mismo email NORMALIZADOS. Pensada para `useQuery` reactivo (parte B): NO lanza por entradas
+ * raras; un valor que, ya recortado, supera su tope se ignora como si no se hubiera enviado
+ * (`valorContacto`, la misma política que decide qué se indexa).
+ *
+ * Lectura acotada: como mucho MAX_CANDIDATOS_POR_VALOR filas de índice por valor y un `get` por
+ * candidato distinto (≤ 100). `coincide` se calcula sobre el DOCUMENTO (fuente de verdad), no
+ * sobre la pertenencia a lo leído, así que el motivo es exacto para toda ficha devuelta.
+ * Orden: los que coinciden por los dos primero, luego nombre, antigüedad e id; se recorta a
+ * MAX_DUPLICADOS solo al final.
+ */
+export const posiblesDuplicados = query({
+  args: { telefono: v.optional(v.string()), email: v.optional(v.string()) },
+  returns: v.array(
+    v.object({
+      id: v.id("prospectos"),
+      nombre: v.string(),
+      coincide: v.array(v.union(v.literal("telefono"), v.literal("email"))),
+    }),
+  ),
+  handler: async (ctx, args) => {
+    const usuarioId = await requireUsuario(ctx);
+    const buscados: Record<TipoContacto, string | undefined> = {
+      telefono: valorContacto("telefono", args.telefono),
+      email: valorContacto("email", args.email),
+    };
+
+    const ids = new Set<Id<"prospectos">>();
+    for (const tipo of ["telefono", "email"] as const) {
+      const valor = buscados[tipo];
+      if (valor === undefined) continue;
+      const filas = await ctx.db
+        .query("contactosProspecto")
+        .withIndex("by_usuario_tipo_valor", (q) => q.eq("usuarioId", usuarioId).eq("tipo", tipo).eq("valor", valor))
+        .take(MAX_CANDIDATOS_POR_VALOR);
+      for (const fila of filas) ids.add(fila.prospectoId);
+    }
+
+    const candidatos: { doc: Doc<"prospectos">; coincide: TipoContacto[] }[] = [];
+    for (const id of ids) {
+      const doc = await ctx.db.get(id);
+      if (doc === null || doc.usuarioId !== usuarioId) continue; // defensa
+      const coincide: TipoContacto[] = [];
+      for (const tipo of ["telefono", "email"] as const) {
+        const buscado = buscados[tipo];
+        if (buscado !== undefined && valorContacto(tipo, doc[tipo]) === buscado) coincide.push(tipo);
+      }
+      if (coincide.length === 0) continue; // defensa: el documento manda sobre el índice
+      candidatos.push({ doc, coincide });
+    }
+
+    candidatos.sort(
+      (a, b) =>
+        b.coincide.length - a.coincide.length ||
+        a.doc.nombre.localeCompare(b.doc.nombre, "es") ||
+        a.doc._creationTime - b.doc._creationTime ||
+        (a.doc._id < b.doc._id ? -1 : a.doc._id > b.doc._id ? 1 : 0),
+    );
+    return candidatos
+      .slice(0, MAX_DUPLICADOS)
+      .map(({ doc, coincide }) => ({ id: doc._id, nombre: doc.nombre, coincide }));
+  },
+});
+
+/** Entero no negativo (o ausente), para los acumulados del relleno. */
+function enteroNoNegativo(valor: number | undefined, campo: string): number {
+  if (valor === undefined) return 0;
+  if (!Number.isInteger(valor) || valor < 0) {
+    throw new Error(`rellenarContactos: ${campo} debe ser un entero no negativo`);
+  }
+  return valor;
+}
+
+type AccionRelleno = "reintentar" | "seguir" | "terminar";
+const accionRellenoValidator = v.union(v.literal("reintentar"), v.literal("seguir"), v.literal("terminar"));
+
+/**
+ * Relleno de `contactosProspecto` para los prospectos que ya existían (JOS-81 §2.5). INTERNA:
+ * se lanza UNA vez tras el despliegue desde el panel de Convex con `{}` y se reprograma sola.
+ *
+ * - Recorre `prospectos` de TODOS los usuarios por páginas acotadas por filas y bytes
+ *   (`conLimites`). Qué hacer con cada página lo decide `siguientePasoRelleno`: una página
+ *   `SplitRequired` no se procesa ni avanza el cursor; se repite con la mitad de filas.
+ * - Idempotente (`sincronizarContactos`): relanzar con `{}` repasa sin duplicar.
+ * - Cada cadena tiene su `ejecucionId`: lo genera el primer lote si no viene y cada
+ *   reprogramación lo propaga sin cambiarlo. Toda llamada lo devuelve, para que el operador
+ *   anote el de SU clic. El log solo lleva recuentos, el id y el cursor opaco: ningún dato
+ *   personal. El relleno ha terminado solo si aparece `TERMINADO` con ese mismo id.
+ * - Los valores históricos fuera de tope no se indexan y se cuentan en `omitidos`.
+ */
+export const rellenarContactos = internalMutation({
+  args: {
+    cursor: v.optional(v.union(v.string(), v.null())),
+    procesadosAntes: v.optional(v.number()),
+    omitidosAntes: v.optional(v.number()),
+    numItems: v.optional(v.number()),
+    ejecucionId: v.optional(v.string()),
+  },
+  returns: v.object({
+    ejecucionId: v.string(),
+    accion: accionRellenoValidator,
+    total: v.number(),
+    omitidos: v.number(),
+  }),
+  // Tipo de retorno anotado a mano: referenciar `internal.prospectos` dentro del propio módulo
+  // crea un ciclo de inferencia (TS7022, mismo caso que gateBorrado.ts).
+  handler: async (
+    ctx,
+    args,
+  ): Promise<{ ejecucionId: string; accion: AccionRelleno; total: number; omitidos: number }> => {
+    const numItems = args.numItems ?? PAGINA_MAX_FILAS;
+    if (!Number.isInteger(numItems) || numItems < 1 || numItems > PAGINA_MAX_FILAS) {
+      throw new Error(`rellenarContactos: numItems debe ser un entero entre 1 y ${PAGINA_MAX_FILAS}`);
+    }
+    const procesadosAntes = enteroNoNegativo(args.procesadosAntes, "procesadosAntes");
+    const omitidosAntes = enteroNoNegativo(args.omitidosAntes, "omitidosAntes");
+    const cursor = args.cursor ?? null;
+
+    // Primer lote de una cadena nueva: id propio. El prefijo del instante ayuda a leer el log;
+    // el sufijo aleatorio evita que dos inicios en el mismo milisegundo compartan id.
+    const nuevaCadena = args.ejecucionId === undefined;
+    const ejecucionId = args.ejecucionId ?? `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+
+    const resultado = await ctx.db.query("prospectos").paginate(conLimites({ cursor, numItems }));
+    const paso = siguientePasoRelleno(resultado, { cursor, numItems, ejecucionId });
+
+    if (nuevaCadena) console.log(`rellenarContactos: ejecucion ${ejecucionId}, INICIO`);
+
+    if (paso.accion === "reintentar") {
+      await ctx.scheduler.runAfter(0, internal.prospectos.rellenarContactos, {
+        ...paso.siguiente,
+        procesadosAntes,
+        omitidosAntes,
+      });
+      console.log(`rellenarContactos: ejecucion ${ejecucionId}, reintento, numItems ${paso.siguiente.numItems}`);
+      return { ejecucionId, accion: paso.accion, total: procesadosAntes, omitidos: omitidosAntes };
+    }
+
+    let omitidos = omitidosAntes;
+    for (const doc of resultado.page) {
+      omitidos += await sincronizarContactos(ctx, doc.usuarioId, doc._id, { telefono: doc.telefono, email: doc.email });
+    }
+    const total = procesadosAntes + resultado.page.length;
+
+    if (paso.accion === "seguir") {
+      await ctx.scheduler.runAfter(0, internal.prospectos.rellenarContactos, {
+        ...paso.siguiente,
+        procesadosAntes: total,
+        omitidosAntes: omitidos,
+      });
+      console.log(
+        `rellenarContactos: ejecucion ${ejecucionId}, lote ${resultado.page.length}, total ${total}, omitidos ${omitidos}, cursor ${resultado.continueCursor}`,
+      );
+    } else {
+      console.log(`rellenarContactos: ejecucion ${ejecucionId}, TERMINADO, total ${total}, omitidos ${omitidos}`);
+    }
+    return { ejecucionId, accion: paso.accion, total, omitidos };
   },
 });
 

@@ -122,4 +122,22 @@ export default defineSchema({
     // habría que iterar prospecto a prospecto. Este índice es lo que hace posible
     // la actividad del período y la serie del gráfico con UNA lectura acotada.
     .index("by_usuario_fecha", ["usuarioId", "fecha"]),
+
+  // JOS-81 (parte A): contactos NORMALIZADOS de cada prospecto, para detectar posibles
+  // duplicados por índice sin leer la base entera. Tabla aparte y no dos campos en
+  // `prospectos` (decisión del CEO, «APRUEBO I6NA opción 1»): el test de presupuesto del
+  // Resumen (resumen.test.ts) deja unos 45 B de holgura por documento y un email normalizado
+  // ocupa hasta ~760 B; ninguna lectura agregada (Resumen, Pipeline, Actividad) toca esta tabla.
+  // Es DERIVADA de prospectos.telefono/email (la fuente de verdad sigue siendo el prospecto):
+  // toda vía que escriba esos campos o borre un prospecto debe mantenerla con los helpers de
+  // convex/lib/contactos.ts. `usuarioId` está denormalizado, como en `interacciones`, para que
+  // la búsqueda quede aislada por tenant desde el prefijo del índice.
+  contactosProspecto: defineTable({
+    usuarioId: v.string(),
+    prospectoId: v.id("prospectos"),
+    tipo: v.union(v.literal("telefono"), v.literal("email")),
+    valor: v.string(), // normalizado (convex/lib/contactos.ts, valorContacto)
+  })
+    .index("by_usuario_tipo_valor", ["usuarioId", "tipo", "valor"])
+    .index("by_prospecto", ["prospectoId"]),
 });

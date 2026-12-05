@@ -1,0 +1,8 @@
+Gates de JOS-81 — 2026-12-05T18:10:58+01:00
+Repo: /home/pepe/proyectos/mi-crm-basic  Commit: 81ebcc1  Rama: feat/jos-81-aviso-duplicados
+
+lint: EXIT 0  (log: /home/pepe/proyectos/mini-fabrica/salidas/JOS-81-gates-20261205-181058-lint.log)
+unit: EXIT 0  (log: /home/pepe/proyectos/mini-fabrica/salidas/JOS-81-gates-20261205-181058-unit.log)
+build: EXIT 0  (log: /home/pepe/proyectos/mini-fabrica/salidas/JOS-81-gates-20261205-181058-build.log)
+
+RESULTADO: PASS
