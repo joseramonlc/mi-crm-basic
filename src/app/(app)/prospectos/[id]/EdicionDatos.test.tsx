@@ -10,6 +10,7 @@ import {
   ERROR_NOMBRE_OBLIGATORIO,
   OPCIONES_COMO_SE_CONOCIO,
 } from "../nuevo/textos";
+import { ERROR_NOTAS_LARGAS, textoErrorNotasLargas } from "@/lib/notas";
 import { GUARDAR_CAMBIOS, TITULO_EDICION } from "./textos";
 import { EdicionDatos } from "./EdicionDatos";
 
@@ -190,5 +191,68 @@ describe("EdicionDatos (JOS-18): formulario co-localizado de la ficha", () => {
     fireEvent.click(screen.getByRole("button", { name: "Cancelar" }));
     expect(onCerrar).toHaveBeenCalledTimes(1);
     expect(onGuardar).not.toHaveBeenCalled();
+  });
+});
+
+describe("EdicionDatos: tope de notas (JOS-74)", () => {
+  const NOTA_LARGA = "a".repeat(2500);
+
+  it("el textarea «Notas» tiene maxlength=2000", () => {
+    montar();
+    expect(screen.getByLabelText("Notas").getAttribute("maxlength")).toBe("2000");
+  });
+
+  it("sin contador con texto corto; con 1.800 caracteres aparece el contador", () => {
+    montar();
+    expect(screen.queryByText(/caracteres$/)).toBeNull();
+    fireEvent.change(screen.getByLabelText("Notas"), { target: { value: "a".repeat(1800) } });
+    expect(screen.getByText("1.800 / 2.000 caracteres")).toBeDefined();
+  });
+
+  it("VALIDATION_ERROR del servidor en notas → error inline, sin banner de red", async () => {
+    const onGuardar = vi.fn().mockRejectedValue(new ConvexError({ code: "VALIDATION_ERROR", field: "notas", message: "notas demasiado largas" }));
+    montar({ onGuardar });
+    fireEvent.change(screen.getByLabelText("Notas"), { target: { value: "Nota nueva." } });
+    fireEvent.submit(screen.getByRole("form", { name: TITULO_EDICION }));
+
+    await waitFor(() => expect(screen.getByText(ERROR_NOTAS_LARGAS)).toBeDefined());
+    expect(screen.queryByText(BANNER_ERROR_RED)).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("nota antigua de 2.500 sin tocar y nombre cambiado: se guarda solo el nombre, sin error de notas", () => {
+    const { onGuardar, formulario } = montar({ prospecto: { ...PROSPECTO, notas: NOTA_LARGA } });
+    fireEvent.change(screen.getByLabelText("Nombre"), { target: { value: "Ana López" } });
+    fireEvent.submit(formulario());
+    expect(onGuardar).toHaveBeenCalledTimes(1);
+    expect(onGuardar).toHaveBeenCalledWith({ nombre: "Ana López" });
+    expect(screen.queryByText(/Las notas no pueden superar/)).toBeNull();
+  });
+
+  it("nota antigua con blancos en los bordes sin tocar: el patch sigue sin notas (comparación normalizada)", () => {
+    const { onGuardar, formulario } = montar({ prospecto: { ...PROSPECTO, notas: " " + NOTA_LARGA + " " } });
+    fireEvent.change(screen.getByLabelText("Nombre"), { target: { value: "Ana López" } });
+    fireEvent.submit(formulario());
+    expect(onGuardar).toHaveBeenCalledTimes(1);
+    expect(onGuardar).toHaveBeenCalledWith({ nombre: "Ana López" });
+    expect(screen.queryByText(/Las notas no pueden superar/)).toBeNull();
+  });
+
+  it("nota antigua modificada pero aún por encima del tope: error con el recuento y no se envía", () => {
+    const { onGuardar, onCerrar, formulario } = montar({ prospecto: { ...PROSPECTO, notas: NOTA_LARGA } });
+    fireEvent.change(screen.getByLabelText("Notas"), { target: { value: "a".repeat(2400) } });
+    fireEvent.submit(formulario());
+    expect(screen.getByText(textoErrorNotasLargas(2400))).toBeDefined();
+    expect(onGuardar).not.toHaveBeenCalled();
+    expect(onCerrar).not.toHaveBeenCalled();
+  });
+
+  it("nota antigua recortada hasta el tope: se guarda con 2.000 caracteres y sin error", () => {
+    const { onGuardar, formulario } = montar({ prospecto: { ...PROSPECTO, notas: NOTA_LARGA } });
+    fireEvent.change(screen.getByLabelText("Notas"), { target: { value: "a".repeat(2000) } });
+    fireEvent.submit(formulario());
+    expect(onGuardar).toHaveBeenCalledTimes(1);
+    expect(onGuardar).toHaveBeenCalledWith({ notas: "a".repeat(2000) });
+    expect(screen.queryByText(/Las notas no pueden superar/)).toBeNull();
   });
 });

@@ -8,6 +8,7 @@ import {
   ERROR_EMAIL_FORMATO,
   ERROR_NOMBRE_OBLIGATORIO,
 } from "./textos";
+import { ERROR_NOTAS_LARGAS } from "@/lib/notas";
 import NuevoProspectoPage from "./page";
 
 // Sin proveedor Convex real (estrategia de JOS-22): se mockean useMutation y
@@ -219,6 +220,35 @@ describe("selector de prioridad (JOS-51)", () => {
 
     await waitFor(() => expect(pushMock).toHaveBeenCalledWith("/prospectos/pB"));
     expect(mutateMock.mock.calls[0][0]).toMatchObject({ prioridad: "low" });
+  });
+});
+
+describe("tope de notas (JOS-74)", () => {
+  it("el textarea «Nota inicial» tiene maxlength=2000", () => {
+    render(<NuevoProspectoPage />);
+    expect(screen.getByLabelText("Nota inicial").getAttribute("maxlength")).toBe("2000");
+  });
+
+  it("sin contador con texto corto; con 1.800 caracteres aparece el contador", () => {
+    render(<NuevoProspectoPage />);
+    const nota = screen.getByLabelText("Nota inicial");
+    fireEvent.change(nota, { target: { value: "Nota corta" } });
+    expect(screen.queryByText(/caracteres$/)).toBeNull();
+    fireEvent.change(nota, { target: { value: "a".repeat(1800) } });
+    expect(screen.getByText("1.800 / 2.000 caracteres")).toBeDefined();
+  });
+
+  it("VALIDATION_ERROR del servidor en notas → error inline bajo el campo, sin banner de red", async () => {
+    mutateMock.mockRejectedValue(new ConvexError({ code: "VALIDATION_ERROR", field: "notas", message: "notas demasiado largas" }));
+    render(<NuevoProspectoPage />);
+    rellenarObligatorios();
+    fireEvent.change(screen.getByLabelText("Nota inicial"), { target: { value: "Una nota" } });
+    fireEvent.submit(boton().closest("form") as HTMLFormElement);
+
+    await waitFor(() => expect(screen.getByText(ERROR_NOTAS_LARGAS)).toBeDefined());
+    expect(screen.queryByText(BANNER_ERROR_RED)).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(pushMock).not.toHaveBeenCalled();
   });
 });
 

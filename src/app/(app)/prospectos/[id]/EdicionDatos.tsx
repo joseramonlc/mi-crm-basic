@@ -4,6 +4,7 @@ import { EMAIL_RE } from "../../../../../convex/lib/validacion";
 import type { ProspectoPublico } from "../../../../../convex/lib/proyecciones";
 import { Button, Input, NativeSelect, PillSelect } from "@/components/ui";
 import { OPCIONES_PRIORIDAD, type PriorityLevel } from "@/lib/prioridad";
+import { ERROR_NOTAS_LARGAS, LONGITUD_MAX_NOTAS, textoContadorNotas, textoErrorNotasLargas } from "@/lib/notas";
 import {
   BANNER_ERROR_RED,
   ERROR_COMO_OBLIGATORIO,
@@ -36,7 +37,7 @@ export interface EdicionDatosProps {
   onCerrar: () => void;
 }
 
-type Campo = "nombre" | "email" | "comoSeConocio";
+type Campo = "nombre" | "email" | "comoSeConocio" | "notas";
 
 /** `data` del contrato de errores de M2, si el rechazo viene de un ConvexError (patrón JOS-15). */
 function datosConvex(e: unknown): { code?: string; field?: string; message?: string } | undefined {
@@ -52,6 +53,7 @@ const ERROR_SERVIDOR: Record<string, { campo: Campo; texto: string }> = {
   nombre: { campo: "nombre", texto: ERROR_NOMBRE_OBLIGATORIO },
   email: { campo: "email", texto: ERROR_EMAIL_FORMATO },
   comoSeConocio: { campo: "comoSeConocio", texto: ERROR_COMO_OBLIGATORIO },
+  notas: { campo: "notas", texto: ERROR_NOTAS_LARGAS },
 };
 
 /**
@@ -114,11 +116,17 @@ export function EdicionDatos({ prospecto, onGuardar, onCerrar }: EdicionDatosPro
     });
   }
 
-  function validar(): boolean {
+  function validar(patch: PatchDatos): boolean {
     const nuevos: Partial<Record<Campo, string>> = {};
     if (nombre.trim() === "") nuevos.nombre = ERROR_NOMBRE_OBLIGATORIO;
     const emailLimpio = email.trim();
     if (emailLimpio !== "" && !EMAIL_RE.test(emailLimpio)) nuevos.email = ERROR_EMAIL_FORMATO;
+    // JOS-74: maxLength no recorta una nota ANTIGUA más larga que el tope. Solo
+    // se valida si viaja en el patch (si no se toca, no bloquea editar otros
+    // campos). `patch.notas` ya va con trim: mide lo mismo que el servidor.
+    if (patch.notas !== undefined && patch.notas.length > LONGITUD_MAX_NOTAS) {
+      nuevos.notas = textoErrorNotasLargas(patch.notas.length);
+    }
     setErrores(nuevos);
     return Object.keys(nuevos).length === 0;
   }
@@ -131,7 +139,9 @@ export function EdicionDatos({ prospecto, onGuardar, onCerrar }: EdicionDatosPro
     if (email.trim() !== inicial.email) patch.email = email.trim();
     if (comoSeConocio !== inicial.comoSeConocio) patch.comoSeConocio = comoSeConocio;
     if (canal !== inicial.canal) patch.canalContactoPreferido = canal;
-    if (notas.trim() !== inicial.notas) patch.notas = notas.trim();
+    // Comparación normalizada (JOS-74): una nota antigua con blancos en los
+    // bordes no debe entrar en el patch si no se ha tocado.
+    if (notas.trim() !== inicial.notas.trim()) patch.notas = notas.trim();
     // Volver a "medium" viaja como "medium": el backend lo traduce a ausencia
     // (prioridadAPersistir), que ES el defecto. No es un caso especial del patch.
     if (prioridad !== inicial.prioridad) patch.prioridad = prioridad;
@@ -142,8 +152,9 @@ export function EdicionDatos({ prospecto, onGuardar, onCerrar }: EdicionDatosPro
     e.preventDefault();
     if (enviando.current) return;
     setErrorGeneral(null);
-    if (!validar()) return;
+    // El patch va primero: la validación de notas depende de si viajan (JOS-74).
     const patch = calcularPatch();
+    if (!validar(patch)) return;
     if (Object.keys(patch).length === 0) {
       onCerrar(); // D2: nada que guardar → lectura, sin llamada ni toast.
       return;
@@ -212,7 +223,20 @@ export function EdicionDatos({ prospecto, onGuardar, onCerrar }: EdicionDatosPro
         }}
       />
       <PillSelect label={LABEL_PRIORIDAD} options={OPCIONES_PRIORIDAD} value={prioridad} onChange={setPrioridad} />
-      <Input label="Notas" multiline rows={3} value={notas} placeholder="Opcional" onChange={(e) => setNotas(e.target.value)} />
+      <Input
+        label="Notas"
+        multiline
+        rows={3}
+        value={notas}
+        placeholder="Opcional"
+        maxLength={LONGITUD_MAX_NOTAS}
+        helper={textoContadorNotas(notas.length)}
+        error={errores.notas}
+        onChange={(e) => {
+          setNotas(e.target.value);
+          limpiarError("notas");
+        }}
+      />
 
       {errorGeneral !== null && (
         <p
